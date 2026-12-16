@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Hands-Free Question Detector</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      margin: 0; padding: 12px; background: #090d16; color: #f3f4f6;
+      display: flex; flex-direction: column; gap: 10px; min-height: 100vh;
+    }
+    .bar { display: flex; gap: 8px; }
+    button {
+      padding: 12px 16px; border-radius: 8px; border: none; font-weight: 700;
+      font-size: 15px; cursor: pointer; background: #16a34a; color: #fff;
+    }
+    #toggleBtn { flex: 1; }
+    button.stop { background: #dc2626; }
+    button.secondary { background: #1f2937; border: 1px solid #374151; color: #d1d5db; }
+    #camBox {
+      position: relative; width: 100%; height: 26vh; border-radius: 10px;
+      overflow: hidden; background: #000; border: 1px solid #1f2937;
+    }
+    video { width: 100%; height: 100%; object-fit: cover; display: block; }
+    #status {
+      font-size: 13px; padding: 8px 12px; border-radius: 8px;
+      background: #111827; border-left: 4px solid #3b82f6; color: #93c5fd;
+    }
+    #answerCard {
+      flex: 1; padding: 16px; border-radius: 10px; background: #111827;
+      border: 1px solid #1f2937; display: flex; flex-direction: column; gap: 10px;
+      overflow-y: auto;
+    }
+    #qText { font-size: 13px; color: #9ca3af; border-bottom: 1px solid #1f2937; padding-bottom: 8px; }
+    #aText { font-size: 20px; font-weight: 700; color: #4ade80; line-height: 1.45; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+
+  <div class="bar">
+    <button id="toggleBtn">Start</button>
+    <button id="keyBtn" class="secondary">Set Key</button>
+  </div>
+
+  <div id="camBox">
+    <video id="video" autoplay playsinline muted></video>
+  </div>
+
+  <div id="status">Tap Start. You will be asked for your API key once on this device.</div>
+
+  <div id="answerCard">
+    <div id="qText">Waiting for first question...</div>
+    <div id="aText"></div>
+  </div>
+
+  <script>
+    const MODEL = "gemini-3.5-flash-lite"; // Switch to "gemini-4-hydrogen" for harder questions
+    const STORAGE_KEY = "gemini_api_key";
+
+    const SAMPLE_SIZE = 128;
+    const GRID = 8;
+    const TICK_MS = 350;
+    const CHANGE_THRESHOLD = 11;
+    const MOTION_SETTLE = 5;
+    const STABLE_TICKS = 2;
+    const COOLDOWN_MS = 1500;
+
+    const toggleBtn = document.getElementById("toggleBtn");
+    const keyBtn = document.getElementById("keyBtn");
+    const video = document.getElementById("video");
+    const statusEl = document.getElementById("status");
+    const qTextEl = document.getElementById("qText");
+    const aTextEl = document.getElementById("aText");
+
+    const sampleCanvas = document.createElement("canvas");
+    sampleCanvas.width = SAMPLE_SIZE;
+    sampleCanvas.height = SAMPLE_SIZE;
+    const sampleCtx = sampleCanvas.getContext("2d", { willReadFrequently: true });
+
+    const captureCanvas = document.createElement("canvas");
+    const captureCtx = captureCanvas.getContext("2d");
+
+    let running = false;
+    let processing = false;
+    let stream = null;
+    let wakeLock = null;
+    let loopTimer = null;
+
+    let prevFrame = null;
+    let lastSolvedFrame = null;
+    let lastQuestion = "";
+    let stableCount = 0;
+    let lastApiTime = 0;
+
+    function setStatus(msg, color = "#3b82f6") {
+      statusEl.textContent = msg;
+      statusEl.style.borderLeftColor = color;
+    }
+
+    function getApiKey(forcePrompt = false) {
+      let key = localStorage.getItem(STORAGE_KEY) || "";
+      if (!key || forcePrompt) {
+        const entered = prompt("Paste your Gemini API key (saved only on this device):", key);
+        if (entered === null) return key;
+        key = entered.trim();
+        if (key) {
+          localStorage.setItem(STORAGE_KEY, key);
+          setStatus("API key saved on this device.", "#10b981");
+        } else {
+          localStorage.removeItem(STORAGE_KEY);
+          setStatus("API key cleared.", "#9ca3af");
+        }
+      }
+      return key;
+    }
+
+    function captureGray() {
+      sampleCtx.drawImage(video, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
+      const rgba = sampleCtx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data;
+      const gray = new Float32Array(SAMPLE_SIZE * SAMPLE_SIZE);
+      let sum = 0;
+      for (let i = 0, j = 0; i < rgba.length; i += 4, j++) {
+        const v = rgba[i] * 0.299 + rgba[i + 1] * 0.587 + rgba[i + 2] * 0.114;
+        gray[j] = v;
+        sum += v;
+      }
+      const mean = sum / gray.length;
+      for (let i = 0; i < gray.length; i++) gray[i] -= mean;
+      return gray;
+    }
+
+    function avgDiff(a, b) {
+      let sum = 0;
+      for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+      return sum / a.length;
+    }
+
+    function maxTileDiff(a, b) {
+      const tile = SAMPLE_SIZE / GRID;
+      let maxVal = 0;
+      for (let ty = 0; ty < GRID; ty++) {
+        for (let tx = 0; tx < GRID; tx++) {
+          let sum = 0;
+          for (let y = 0; y < tile; y++) {
+            const row = (ty * tile + y) * SAMPLE_SIZE + tx * tile;
+            for (let x = 0; x < tile; x++) {
+              sum += Math.abs(a[row + x] - b[row + x]);
+            }
+          }
+          const avg = sum / (tile * tile);
+          if (avg > maxVal) maxVal = avg;
+        }
+      }
+      return maxVal;
+    }
+
+    async function detectAndAnswer(snapshotGray) {
+      const apiKey = localStorage.getItem(STORAGE_KEY) || "";
+      if (!apiKey) {
+        setStatus("Missing API key. Tap Set Key.", "#ef4444");
+        return;
+      }
+
+      processing = true;
+      lastApiTime = Date.now();
+      setStatus("New screen detected — reading question...", "#f59e0b");
+
+      const vw = video.videoWidth || 1280;
+      const vh = video.videoHeight || 720;
+      const scale = Math.min(1, 1280 / vw);
+      captureCanvas.width = Math.round(vw * scale);
+      captureCanvas.height = Math.round(vh * scale);
+      captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+
+      const base64 = captureCanvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+
+      const promptText = `Look at the screen in this camera image.
+Previous question already answered: ${lastQuestion ? JSON.stringify(lastQuestion) : "NONE"}
+
+Respond ONLY in valid JSON with this exact schema:
+{
+  "status": "new" | "same" | "none",
+  "question": "short summary of the question on screen",
+  "answer": "direct answer (for MCQ give the exact option letter and text first, then a 1-sentence reason)"
+}
+
+Rules:
+- If no question or problem is readable on screen, set status to "none".
+- If it is the same question as the previous question, set status to "same".
+- If it is a new/different question, set status to "new" and provide the accurate answer immediately.`;
+
+      try {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              generationConfig: { responseMimeType: "application/json" },
+              contents: [{
+                parts: [
+                  { text: promptText },
+                  { inline_data: { mime_type: "image/jpeg", data: base64 } }
+                ]
+              }]
+            })
+          }
+        );
+
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
+
+        let raw = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+        raw = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+        const parsed = JSON.parse(raw);
+
+        lastSolvedFrame = snapshotGray;
+
+        if (parsed.status === "new" && parsed.answer) {
+          lastQuestion = parsed.question || "";
+          qTextEl.textContent = `Q: ${lastQuestion}`;
+          aTextEl.textContent = parsed.answer;
+          if (navigator.vibrate) navigator.vibrate(60);
+          setStatus("Answered — auto-watching for next question...", "#10b981");
+        } else if (parsed.status === "same") {
+          setStatus("Same question — auto-watching for next question...", "#10b981");
+        } else {
+          setStatus("No question on screen — auto-watching...", "#60a5fa");
+        }
+      } catch (err) {
+        setStatus(`Error: ${err.message} — retrying on next change`, "#ef4444");
+      } finally {
+        processing = false;
+      }
+    }
+
+    function watchTick() {
+      if (!running || processing || video.readyState < 2) return;
+      if (Date.now() - lastApiTime < COOLDOWN_MS) return;
+
+      const curr = captureGray();
+
+      if (!lastSolvedFrame) {
+        prevFrame = curr;
+        detectAndAnswer(curr);
+        return;
+      }
+
+      const changed = maxTileDiff(curr, lastSolvedFrame);
+      const motion = prevFrame ? avgDiff(curr, prevFrame) : 999;
+      prevFrame = curr;
+
+      if (changed > CHANGE_THRESHOLD) {
+        if (motion < MOTION_SETTLE) {
+          stableCount++;
+          setStatus("Change detected — locking on...", "#60a5fa");
+          if (stableCount >= STABLE_TICKS) {
+            stableCount = 0;
+            detectAndAnswer(curr);
+          }
+        } else {
+          stableCount = 0;
+          setStatus("Screen moving — waiting to settle...", "#60a5fa");
+        }
+      } else {
+        stableCount = 0;
+      }
+    }
+
+    async function requestWakeLock() {
+      if ("wakeLock" in navigator) {
+        try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
+      }
+    }
+
+    async function start() {
+      const apiKey = getApiKey(false);
+      if (!apiKey) {
+        setStatus("API key required. Tap Start or Set Key to enter it.", "#ef4444");
+        return;
+      }
+
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setStatus("Camera blocked: open this page over HTTPS (GitHub Pages) or localhost.", "#ef4444");
+        return;
+      }
+
+      try {
+        setStatus("Starting rear camera...", "#3b82f6");
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
+          },
+          audio: false
+        });
+
+        video.srcObject = stream;
+        await video.play();
+
+        const track = stream.getVideoTracks()[0];
+        const caps = track.getCapabilities ? track.getCapabilities() : {};
+        if (caps.focusMode && caps.focusMode.includes("continuous")) {
+          await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+        }
+
+        await requestWakeLock();
+
+        running = true;
+        prevFrame = null;
+        lastSolvedFrame = null;
+        lastQuestion = "";
+        stableCount = 0;
+
+        toggleBtn.textContent = "Stop";
+        toggleBtn.classList.add("stop");
+        loopTimer = setInterval(watchTick, TICK_MS);
+      } catch (err) {
+        setStatus(`Camera error: ${err.message}`, "#ef4444");
+      }
+    }
+
+    function stop() {
+      running = false;
+      if (loopTimer) clearInterval(loopTimer);
+      if (stream) stream.getTracks().forEach(t => t.stop());
+      if (wakeLock) wakeLock.release().catch(() => {});
+      stream = null;
+      wakeLock = null;
+      toggleBtn.textContent = "Start";
+      toggleBtn.classList.remove("stop");
+      setStatus("Stopped.", "#9ca3af");
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (running && document.visibilityState === "visible") requestWakeLock();
+    });
+
+    keyBtn.addEventListener("click", () => getApiKey(true));
+    toggleBtn.addEventListener("click", () => (running ? stop() : start()));
+  </script>
+</body>
+</html>
