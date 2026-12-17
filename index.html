@@ -19,7 +19,7 @@
     button.stop { background: #dc2626; }
     button.secondary { background: #1f2937; border: 1px solid #374151; color: #d1d5db; }
     #camBox {
-      position: relative; width: 100%; height: 24vh; border-radius: 10px;
+      width: 100%; height: 24vh; border-radius: 10px;
       overflow: hidden; background: #000; border: 1px solid #1f2937;
     }
     video { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -43,11 +43,8 @@
     <button id="keyBtn" class="secondary">Set Key</button>
   </div>
 
-  <div id="camBox">
-    <video id="video" autoplay playsinline muted></video>
-  </div>
-
-  <div id="status">Tap Start for instant detection (no settle delay).</div>
+  <div id="camBox"><video id="video" autoplay playsinline muted></video></div>
+  <div id="status">Tap Start for instant detection.</div>
 
   <div id="answerCard">
     <div id="qText">Waiting for question...</div>
@@ -60,35 +57,27 @@
 
     const SAMPLE_SIZE = 96;
     const GRID = 6;
-    const TICK_MS = 250;          // Check screen 4 times per second
-    const CHANGE_THRESHOLD = 9;   // Triggers immediately on screen change
-    const COOLDOWN_MS = 700;      // Brief pause after an answer finishes
-    const FALLBACK_RESCAN_MS = 3000; // Auto-recheck every 3s even on subtle changes
+    const TICK_MS = 100;          // Check the camera 10 times per second
+    const CHANGE_THRESHOLD = 7;   // Screen change that triggers a scan
+    const CHANGE_GAP_MS = 350;    // Minimum gap between scans when the screen changes
+    const IDLE_GAP_MS = 1200;     // Rescan interval when nothing changes
+    const MAX_IN_FLIGHT = 2;      // Don't wait for the previous reply
+    const TIMEOUT_MS = 8000;
 
-    const toggleBtn = document.getElementById("toggleBtn");
-    const keyBtn = document.getElementById("keyBtn");
-    const video = document.getElementById("video");
-    const statusEl = document.getElementById("status");
-    const qTextEl = document.getElementById("qText");
-    const aTextEl = document.getElementById("aText");
+    const $ = id => document.getElementById(id);
+    const toggleBtn = $("toggleBtn"), keyBtn = $("keyBtn"), video = $("video");
+    const statusEl = $("status"), qTextEl = $("qText"), aTextEl = $("aText");
 
     const sampleCanvas = document.createElement("canvas");
-    sampleCanvas.width = SAMPLE_SIZE;
-    sampleCanvas.height = SAMPLE_SIZE;
+    sampleCanvas.width = sampleCanvas.height = SAMPLE_SIZE;
     const sampleCtx = sampleCanvas.getContext("2d", { willReadFrequently: true });
-
     const captureCanvas = document.createElement("canvas");
     const captureCtx = captureCanvas.getContext("2d");
 
-    let running = false;
-    let processing = false;
-    let stream = null;
-    let wakeLock = null;
-    let loopTimer = null;
-
-    let lastScannedFrame = null;
-    let lastQuestion = "";
-    let lastDoneTime = 0;
+    let running = false, stream = null, wakeLock = null, loopTimer = null;
+    let lastSentFrame = null, lastSentTime = 0, pauseUntil = 0;
+    let lastQuestion = "", seq = 0, shownSeq = 0;
+    const inFlight = new Set();
 
     function setStatus(msg, color = "#3b82f6") {
       statusEl.textContent = msg;
@@ -118,9 +107,8 @@
       const gray = new Float32Array(SAMPLE_SIZE * SAMPLE_SIZE);
       let sum = 0;
       for (let i = 0, j = 0; i < rgba.length; i += 4, j++) {
-        const v = rgba[i] * 0.299 + rgba[i + 1] * 0.587 + rgba[i + 2] * 0.114;
-        gray[j] = v;
-        sum += v;
+        gray[j] = rgba[i] * 0.299 + rgba[i + 1] * 0.587 + rgba[i + 2] * 0.114;
+        sum += gray[j];
       }
       const mean = sum / gray.length;
       for (let i = 0; i < gray.length; i++) gray[i] -= mean;
@@ -135,112 +123,126 @@
           let sum = 0;
           for (let y = 0; y < tile; y++) {
             const row = (ty * tile + y) * SAMPLE_SIZE + tx * tile;
-            for (let x = 0; x < tile; x++) {
-              sum += Math.abs(a[row + x] - b[row + x]);
-            }
+            for (let x = 0; x < tile; x++) sum += Math.abs(a[row + x] - b[row + x]);
           }
-          const avg = sum / (tile * tile);
-          if (avg > maxVal) maxVal = avg;
+          maxVal = Math.max(maxVal, sum / (tile * tile));
         }
       }
       return maxVal;
     }
 
-    async function detectAndAnswer(snapshotGray) {
-      const apiKey = localStorage.getItem(STORAGE_KEY) || "";
-      if (!apiKey) {
-        setStatus("Missing API key. Tap Set Key.", "#ef4444");
-        return;
-      }
-
-      processing = true;
-      lastScannedFrame = snapshotGray;
-      setStatus("Scanning...", "#f59e0b");
-
+    function grabImage() {
       const vw = video.videoWidth || 1280;
       const vh = video.videoHeight || 720;
       const scale = Math.min(1, 1024 / vw);
       captureCanvas.width = Math.round(vw * scale);
       captureCanvas.height = Math.round(vh * scale);
       captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+      return captureCanvas.toDataURL("image/jpeg", 0.7).split(",")[1];
+    }
 
-      const base64 = captureCanvas.toDataURL("image/jpeg", 0.78).split(",")[1];
+    // Shows the reply while it is still arriving
+    function render(id, text) {
+      if (!running || id < shownSeq || !text.startsWith("A:")) return;
+      shownSeq = id;
+      const [answer, question] = text.slice(2).split(/\nQ:/);
+      aTextEl.textContent = answer.replace(/\nQ?$/, "").trim();
+      if (question !== undefined) {
+        lastQuestion = question.trim();
+        qTextEl.textContent = `Q: ${lastQuestion}`;
+      } else {
+        qTextEl.textContent = "Reading question...";
+      }
+    }
+
+    async function scan() {
+      const apiKey = localStorage.getItem(STORAGE_KEY) || "";
+      if (!apiKey) return setStatus("Missing API key. Tap Set Key.", "#ef4444");
+
+      const id = ++seq;
+      const controller = new AbortController();
+      inFlight.add(controller);
+      const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
       const promptText = `Read the question or problem on the screen in this camera image.
 Previous question already answered: ${lastQuestion ? JSON.stringify(lastQuestion) : "NONE"}
 
-Return ONLY valid JSON:
-{
-  "status": "new" | "same" | "none",
-  "question": "short summary of the question",
-  "answer": "direct answer first (for MCQ give the exact option letter and text, then 1 short sentence why)"
-}
-
-Rules:
-- If no readable question is visible, set status to "none".
-- If it is the same question as before, set status to "same".
-- If it is a new question, set status to "new" and answer immediately.`;
+Reply in plain text using exactly one of these:
+NONE  (no question, or it is cut off or too blurry to read reliably)
+SAME  (it is the previous question)
+A: <direct answer; for MCQ the option letter and text, then 1 short sentence why>
+Q: <short summary of the question>`;
 
       try {
         const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`,
           {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            signal: controller.signal,
+            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
             body: JSON.stringify({
-              generationConfig: { responseMimeType: "application/json" },
-              contents: [{
-                parts: [
-                  { text: promptText },
-                  { inline_data: { mime_type: "image/jpeg", data: base64 } }
-                ]
-              }]
+              generationConfig: { thinkingConfig: { thinkingLevel: "minimal" } },
+              contents: [{ parts: [
+                { inline_data: { mime_type: "image/jpeg", data: grabImage() } },
+                { text: promptText }
+              ] }]
             })
           }
         );
 
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error?.message || `HTTP ${res.status}`);
+        if (!res.ok) {
+          pauseUntil = Date.now() + (res.status === 429 ? 10000 : 3000);
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error?.message || `HTTP ${res.status}`);
+        }
 
-        let raw = data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-        raw = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
-        const parsed = JSON.parse(raw);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "", text = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop();
+          for (const line of lines) {
+            if (!line.startsWith("data:")) continue;
+            const chunk = JSON.parse(line.slice(5));
+            for (const part of chunk.candidates?.[0]?.content?.parts || []) {
+              if (!part.thought) text += part.text || "";
+            }
+            render(id, text.trimStart());
+          }
+        }
 
-        if (parsed.status === "new" && parsed.answer) {
-          lastQuestion = parsed.question || "";
-          qTextEl.textContent = `Q: ${lastQuestion}`;
-          aTextEl.textContent = parsed.answer;
+        if (!running || id < shownSeq) return;
+        if (text.trim().startsWith("A:")) {
           if (navigator.vibrate) navigator.vibrate(50);
-          setStatus("Answered — watching for next question...", "#10b981");
-        } else if (parsed.status === "same") {
-          setStatus("Same question — watching for next question...", "#10b981");
+          setStatus("Answered. Watching for the next question...", "#10b981");
         } else {
-          setStatus("No question seen — watching...", "#60a5fa");
+          setStatus("Watching...", "#60a5fa");
         }
       } catch (err) {
-        setStatus(`Error: ${err.message}`, "#ef4444");
+        if (running && err.name !== "AbortError") setStatus(`Error: ${err.message}`, "#ef4444");
       } finally {
-        lastDoneTime = Date.now();
-        processing = false;
+        clearTimeout(timer);
+        inFlight.delete(controller);
       }
     }
 
     function watchTick() {
-      if (!running || processing || video.readyState < 2) return;
+      const now = Date.now();
+      if (!running || video.readyState < 2 || now < pauseUntil || inFlight.size >= MAX_IN_FLIGHT) return;
 
-      const elapsed = Date.now() - lastDoneTime;
-      if (elapsed < COOLDOWN_MS) return;
+      const since = now - lastSentTime;
+      if (since < CHANGE_GAP_MS) return;
 
       const curr = captureGray();
-
-      if (!lastScannedFrame) {
-        detectAndAnswer(curr);
-        return;
-      }
-
-      const changed = maxTileDiff(curr, lastScannedFrame);
-      if (changed > CHANGE_THRESHOLD || elapsed >= FALLBACK_RESCAN_MS) {
-        detectAndAnswer(curr);
+      const changed = !lastSentFrame || maxTileDiff(curr, lastSentFrame) > CHANGE_THRESHOLD;
+      if (changed || since >= IDLE_GAP_MS) {
+        lastSentFrame = curr;
+        lastSentTime = now;
+        scan();
       }
     }
 
@@ -251,46 +253,34 @@ Rules:
     }
 
     async function start() {
-      const apiKey = getApiKey(false);
-      if (!apiKey) {
-        setStatus("API key required. Tap Start or Set Key to enter it.", "#ef4444");
-        return;
-      }
-
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setStatus("Camera blocked: open over HTTPS (GitHub Pages) or localhost.", "#ef4444");
-        return;
+      if (!getApiKey()) return setStatus("API key required. Tap Start or Set Key to enter it.", "#ef4444");
+      if (!navigator.mediaDevices?.getUserMedia) {
+        return setStatus("Camera blocked: open over HTTPS (GitHub Pages) or localhost.", "#ef4444");
       }
 
       try {
-        setStatus("Starting rear camera...", "#3b82f6");
+        setStatus("Starting rear camera...");
         stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: "environment" },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 }
-          },
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false
         });
-
         video.srcObject = stream;
         await video.play();
 
         const track = stream.getVideoTracks()[0];
         const caps = track.getCapabilities ? track.getCapabilities() : {};
-        if (caps.focusMode && caps.focusMode.includes("continuous")) {
+        if (caps.focusMode?.includes("continuous")) {
           await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
         }
-
         await requestWakeLock();
 
         running = true;
-        lastScannedFrame = null;
+        lastSentFrame = null;
+        lastSentTime = pauseUntil = 0;
         lastQuestion = "";
-        lastDoneTime = 0;
-
         toggleBtn.textContent = "Stop";
         toggleBtn.classList.add("stop");
+        setStatus("Watching...");
         loopTimer = setInterval(watchTick, TICK_MS);
       } catch (err) {
         setStatus(`Camera error: ${err.message}`, "#ef4444");
@@ -299,11 +289,11 @@ Rules:
 
     function stop() {
       running = false;
-      if (loopTimer) clearInterval(loopTimer);
+      clearInterval(loopTimer);
+      inFlight.forEach(c => c.abort());
       if (stream) stream.getTracks().forEach(t => t.stop());
       if (wakeLock) wakeLock.release().catch(() => {});
-      stream = null;
-      wakeLock = null;
+      stream = wakeLock = null;
       toggleBtn.textContent = "Start";
       toggleBtn.classList.remove("stop");
       setStatus("Stopped.", "#9ca3af");
@@ -312,7 +302,6 @@ Rules:
     document.addEventListener("visibilitychange", () => {
       if (running && document.visibilityState === "visible") requestWakeLock();
     });
-
     keyBtn.addEventListener("click", () => getApiKey(true));
     toggleBtn.addEventListener("click", () => (running ? stop() : start()));
   </script>
