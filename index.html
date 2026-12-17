@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Hands-Free Question Detector</title>
+  <title>Instant Question Detector</title>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
     body {
@@ -19,7 +19,7 @@
     button.stop { background: #dc2626; }
     button.secondary { background: #1f2937; border: 1px solid #374151; color: #d1d5db; }
     #camBox {
-      position: relative; width: 100%; height: 26vh; border-radius: 10px;
+      position: relative; width: 100%; height: 24vh; border-radius: 10px;
       overflow: hidden; background: #000; border: 1px solid #1f2937;
     }
     video { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -47,24 +47,23 @@
     <video id="video" autoplay playsinline muted></video>
   </div>
 
-  <div id="status">Tap Start. You will be asked for your API key once on this device.</div>
+  <div id="status">Tap Start for instant detection (no settle delay).</div>
 
   <div id="answerCard">
-    <div id="qText">Waiting for first question...</div>
+    <div id="qText">Waiting for question...</div>
     <div id="aText"></div>
   </div>
 
   <script>
-    const MODEL = "gemini-3.5-flash-lite"; // Switch to "gemini-4-hydrogen" for harder questions
+    const MODEL = "gemini-3.5-flash-lite";
     const STORAGE_KEY = "gemini_api_key";
 
-    const SAMPLE_SIZE = 128;
-    const GRID = 8;
-    const TICK_MS = 350;
-    const CHANGE_THRESHOLD = 11;
-    const MOTION_SETTLE = 5;
-    const STABLE_TICKS = 2;
-    const COOLDOWN_MS = 1500;
+    const SAMPLE_SIZE = 96;
+    const GRID = 6;
+    const TICK_MS = 250;          // Check screen 4 times per second
+    const CHANGE_THRESHOLD = 9;   // Triggers immediately on screen change
+    const COOLDOWN_MS = 700;      // Brief pause after an answer finishes
+    const FALLBACK_RESCAN_MS = 3000; // Auto-recheck every 3s even on subtle changes
 
     const toggleBtn = document.getElementById("toggleBtn");
     const keyBtn = document.getElementById("keyBtn");
@@ -87,11 +86,9 @@
     let wakeLock = null;
     let loopTimer = null;
 
-    let prevFrame = null;
-    let lastSolvedFrame = null;
+    let lastScannedFrame = null;
     let lastQuestion = "";
-    let stableCount = 0;
-    let lastApiTime = 0;
+    let lastDoneTime = 0;
 
     function setStatus(msg, color = "#3b82f6") {
       statusEl.textContent = msg;
@@ -130,12 +127,6 @@
       return gray;
     }
 
-    function avgDiff(a, b) {
-      let sum = 0;
-      for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
-      return sum / a.length;
-    }
-
     function maxTileDiff(a, b) {
       const tile = SAMPLE_SIZE / GRID;
       let maxVal = 0;
@@ -163,32 +154,32 @@
       }
 
       processing = true;
-      lastApiTime = Date.now();
-      setStatus("New screen detected — reading question...", "#f59e0b");
+      lastScannedFrame = snapshotGray;
+      setStatus("Scanning...", "#f59e0b");
 
       const vw = video.videoWidth || 1280;
       const vh = video.videoHeight || 720;
-      const scale = Math.min(1, 1280 / vw);
+      const scale = Math.min(1, 1024 / vw);
       captureCanvas.width = Math.round(vw * scale);
       captureCanvas.height = Math.round(vh * scale);
       captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
 
-      const base64 = captureCanvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+      const base64 = captureCanvas.toDataURL("image/jpeg", 0.78).split(",")[1];
 
-      const promptText = `Look at the screen in this camera image.
+      const promptText = `Read the question or problem on the screen in this camera image.
 Previous question already answered: ${lastQuestion ? JSON.stringify(lastQuestion) : "NONE"}
 
-Respond ONLY in valid JSON with this exact schema:
+Return ONLY valid JSON:
 {
   "status": "new" | "same" | "none",
-  "question": "short summary of the question on screen",
-  "answer": "direct answer (for MCQ give the exact option letter and text first, then a 1-sentence reason)"
+  "question": "short summary of the question",
+  "answer": "direct answer first (for MCQ give the exact option letter and text, then 1 short sentence why)"
 }
 
 Rules:
-- If no question or problem is readable on screen, set status to "none".
-- If it is the same question as the previous question, set status to "same".
-- If it is a new/different question, set status to "new" and provide the accurate answer immediately.`;
+- If no readable question is visible, set status to "none".
+- If it is the same question as before, set status to "same".
+- If it is a new question, set status to "new" and answer immediately.`;
 
       try {
         const res = await fetch(
@@ -215,56 +206,41 @@ Rules:
         raw = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
         const parsed = JSON.parse(raw);
 
-        lastSolvedFrame = snapshotGray;
-
         if (parsed.status === "new" && parsed.answer) {
           lastQuestion = parsed.question || "";
           qTextEl.textContent = `Q: ${lastQuestion}`;
           aTextEl.textContent = parsed.answer;
-          if (navigator.vibrate) navigator.vibrate(60);
-          setStatus("Answered — auto-watching for next question...", "#10b981");
+          if (navigator.vibrate) navigator.vibrate(50);
+          setStatus("Answered — watching for next question...", "#10b981");
         } else if (parsed.status === "same") {
-          setStatus("Same question — auto-watching for next question...", "#10b981");
+          setStatus("Same question — watching for next question...", "#10b981");
         } else {
-          setStatus("No question on screen — auto-watching...", "#60a5fa");
+          setStatus("No question seen — watching...", "#60a5fa");
         }
       } catch (err) {
-        setStatus(`Error: ${err.message} — retrying on next change`, "#ef4444");
+        setStatus(`Error: ${err.message}`, "#ef4444");
       } finally {
+        lastDoneTime = Date.now();
         processing = false;
       }
     }
 
     function watchTick() {
       if (!running || processing || video.readyState < 2) return;
-      if (Date.now() - lastApiTime < COOLDOWN_MS) return;
+
+      const elapsed = Date.now() - lastDoneTime;
+      if (elapsed < COOLDOWN_MS) return;
 
       const curr = captureGray();
 
-      if (!lastSolvedFrame) {
-        prevFrame = curr;
+      if (!lastScannedFrame) {
         detectAndAnswer(curr);
         return;
       }
 
-      const changed = maxTileDiff(curr, lastSolvedFrame);
-      const motion = prevFrame ? avgDiff(curr, prevFrame) : 999;
-      prevFrame = curr;
-
-      if (changed > CHANGE_THRESHOLD) {
-        if (motion < MOTION_SETTLE) {
-          stableCount++;
-          setStatus("Change detected — locking on...", "#60a5fa");
-          if (stableCount >= STABLE_TICKS) {
-            stableCount = 0;
-            detectAndAnswer(curr);
-          }
-        } else {
-          stableCount = 0;
-          setStatus("Screen moving — waiting to settle...", "#60a5fa");
-        }
-      } else {
-        stableCount = 0;
+      const changed = maxTileDiff(curr, lastScannedFrame);
+      if (changed > CHANGE_THRESHOLD || elapsed >= FALLBACK_RESCAN_MS) {
+        detectAndAnswer(curr);
       }
     }
 
@@ -282,7 +258,7 @@ Rules:
       }
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        setStatus("Camera blocked: open this page over HTTPS (GitHub Pages) or localhost.", "#ef4444");
+        setStatus("Camera blocked: open over HTTPS (GitHub Pages) or localhost.", "#ef4444");
         return;
       }
 
@@ -309,10 +285,9 @@ Rules:
         await requestWakeLock();
 
         running = true;
-        prevFrame = null;
-        lastSolvedFrame = null;
+        lastScannedFrame = null;
         lastQuestion = "";
-        stableCount = 0;
+        lastDoneTime = 0;
 
         toggleBtn.textContent = "Stop";
         toggleBtn.classList.add("stop");
