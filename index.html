@@ -28,7 +28,6 @@
       background: #111827; border-left: 4px solid #3b82f6; color: #93c5fd;
       word-break: break-word;
     }
-    #dbg { font-size: 11px; color: #6b7280; padding: 0 4px; }
     #answerCard {
       flex: 1; padding: 16px; border-radius: 10px; background: #111827;
       border: 1px solid #1f2937; display: flex; flex-direction: column; gap: 10px;
@@ -43,12 +42,10 @@
   <div class="bar">
     <button id="toggleBtn">Start</button>
     <button id="keyBtn" class="secondary">Set Key</button>
-    <button id="testBtn" class="secondary">Test API</button>
   </div>
 
   <div id="camBox"><video id="video" autoplay playsinline muted></video></div>
-  <div id="status">Tap Test API first to check your key, then Start.</div>
-  <div id="dbg"></div>
+  <div id="status">Tap Start. Tap the answer box to re-read the screen.</div>
 
   <div id="answerCard">
     <div id="qText">Waiting for question...</div>
@@ -58,32 +55,20 @@
   <script>
     const MODEL = "gemini-3.5-flash-lite";
     const STORAGE_KEY = "gemini_api_key";
-    const BASE = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}`;
+    const THINKING = "minimal";    // "minimal" = fastest (your original). Try "low" for harder questions.
 
-    // ---- Tuning ----
-    const THINK_LADDER = ["high", "medium", "low", "minimal"];
-    let thinkIdx = 1;              // starts at "medium", steps down automatically if the API rejects it
-    const MAX_OUT_TOKENS = 2000;   // thinking tokens count here, keep it high
     const SAMPLE_SIZE = 96;
     const GRID = 6;
-    const TICK_MS = 40;            // camera checks per second = 25
-    const CHANGE_THRESHOLD = 12;   // how different from the answered frame = "new content"
-    const CHANGE_TICKS = 5;        // must differ this many ticks in a row (about 200 ms)
-    const SETTLE_MS = 350;         // after a change, the view must be steady this long before sending
-    const STEADY_DIFF = 5;         // frame-to-frame difference below this = steady
-    const MIN_DETAIL = 60000;      // below this the view has no text (blank wall), so nothing is sent
-    const COLLECT_MS = 150;        // pick the sharpest frame inside this window
-    const MIN_GAP_MS = 2500;       // hard minimum gap between sends
-    const MAX_PER_MIN = 10;        // hard cap on requests per minute
-    const RETRY_GAP_MS = 700;      // wait before retrying an unreadable frame
-    const MAX_RETRIES = 1;         // one retry, then wait for genuinely new content
-    const TIMEOUT_MS = 25000;
-    const IMG_W = 1280;
-    const JPEG_Q = 0.8;
+    const TICK_MS = 100;           // check the camera 10 times per second
+    const STEADY_DIFF = 6;         // frame-to-frame change below this = camera is steady
+    const SETTLE_MS = 400;         // must stay steady this long before sending
+    const CHANGE_THRESHOLD = 12;   // how different from the last sent frame = new question
+    const MIN_GAP_MS = 2000;       // minimum time between requests
+    const TIMEOUT_MS = 15000;
 
     const $ = id => document.getElementById(id);
-    const toggleBtn = $("toggleBtn"), keyBtn = $("keyBtn"), testBtn = $("testBtn"), video = $("video");
-    const statusEl = $("status"), dbgEl = $("dbg"), qTextEl = $("qText"), aTextEl = $("aText");
+    const toggleBtn = $("toggleBtn"), keyBtn = $("keyBtn"), video = $("video");
+    const statusEl = $("status"), qTextEl = $("qText"), aTextEl = $("aText");
 
     const sampleCanvas = document.createElement("canvas");
     sampleCanvas.width = sampleCanvas.height = SAMPLE_SIZE;
@@ -91,83 +76,9 @@
     const captureCanvas = document.createElement("canvas");
     const captureCtx = captureCanvas.getContext("2d");
 
-    // ---- State ----
-    let running = false, halted = false, stream = null, wakeLock = null, loopTimer = null;
-    let pauseUntil = 0, lastQuestion = "", seq = 0, shownSeq = 0;
-    const inFlight = new Set();
-
-    let mode = "watch";   // watch | collect | wait
-    let refFrame = null, sentGray = null, changeTicks = 0, collectStart = 0, retries = 0;
-    let bestBmp = null, bestGray = null, bestScore = -1, grabbing = false;
-    let currentCtrl = null, lastSendTime = 0, lastDiff = 0, tickN = 0;
-    let prevGray = null, lastGray = null, steadySince = 0, lastDetail = 0;
-    let sentTimes = [], totalSent = 0, forceSend = false;
-
-    // ---- Prompt ----
-    function buildPrompt() {
-      return `You are an expert exam solver. A live camera is pointed at a screen showing an assessment. Your answers are used as the answer key, so accuracy matters more than anything else.
-Previous question already answered: ${lastQuestion ? JSON.stringify(lastQuestion) : "NONE"}
-
-SCREEN-READING RULES
-- The image may be blurry, tilted, glared or partly visible. Read only what is clearly visible.
-- If any part of the question, any option, or any code line is cut off or unreadable, reply NONE. Never guess missing text.
-- If it is the same question as the previous one, reply SAME. Never answer the same question twice.
-- If the screen shows a question that is only partly in view, reply NONE and wait for a better frame.
-- Never invent options, numbers or code that are not on the screen.
-
-HOW TO SOLVE (all question types)
-1. Read the full question, every option, all numbers, units, code and tables.
-2. Identify the type, then solve it yourself BEFORE looking at the options. Match your result to an option.
-3. If no option matches, redo the work. Watch for traps: NOT, EXCEPT, incorrect, minimum, at least.
-4. Verify a second way: substitute back, test small values, or eliminate the other options.
-5. Never pick an answer because it looks familiar. Never guess.
-
-QUANTITATIVE APTITUDE
-- Identify the topic (percentage, ratio, profit/loss, time and work, speed/distance, interest, average, mixtures, permutation/combination, probability, series, algebra).
-- Write the equation, solve with exact arithmetic, keep fractions exact until the end, check units, and substitute back.
-- Traps: simple vs compound interest, "increase by" vs "increase to", successive percentages.
-
-LOGICAL REASONING
-- Series: test differences, ratios, squares, alternating and position-based rules.
-- Arrangements and puzzles: build a table, apply every clue, confirm no clue is broken.
-- Syllogisms: use only the given statements, not real-world knowledge. Check each conclusion separately.
-- Blood relations and directions: draw the tree or path step by step.
-
-CS FUNDAMENTALS (OS, DBMS, Networks, OOP)
-- Use standard textbook behavior.
-- OS: scheduling (draw the Gantt chart), deadlock, paging (trace every reference), semaphores.
-- DBMS: find candidate keys before normal forms, trace SQL on the given data, ACID, joins.
-- Networks: OSI/TCP-IP layers, ports, subnetting (calculate exactly), HTTP codes.
-- OOP: follow the language named in the question.
-- For "which is TRUE/FALSE", check every option.
-
-DATA STRUCTURES AND ALGORITHMS
-- Complexity: count loops and recursion, take the dominant term, check best/average/worst as asked.
-- Trees and sorting: simulate step by step on the given input. Watch BST rules, height vs depth, stability.
-- Arrays and strings: watch off-by-one errors and 0-based vs 1-based indexing.
-
-PROGRAMMING AND CODE OUTPUT
-- Trace the code line by line with variable values. Never guess the output.
-- Watch for integer division, precedence, pre/post increment, short-circuit evaluation, scope, pass by value vs reference, overflow, missing break.
-- If the code has a compile error or undefined behavior and that option exists, choose it.
-- Use the exact rules of the language shown.
-
-CODING CHALLENGE
-- Restate the input, output and constraints, pick an algorithm that fits, dry-run the sample by hand, and check edge cases.
-- Give the final code only, compact, in the language shown (default to the most common one).
-
-WORK ATTITUDE (situational judgment)
-- Choose the option showing ownership, honesty, teamwork, clear communication, a learning mindset, professionalism and respect for rules.
-- Prefer constructive action and proper escalation. Avoid ignoring the problem, blaming others, hiding mistakes or breaking rules.
-- For "best" and "worst", rank by that standard.
-
-OUTPUT FORMAT
-Reply in plain text using exactly one of:
-NONE
-SAME
-A: <one short answer. If there are options, only the letter and its text, like "B) 42". No explanation. For code, only the code.>
-Q: <short summary of the question>`;
-    }
+    let running = false, busy = false, stream = null, wakeLock = null, loopTimer = null;
+    let prevGray = null, sentFrame = null, steadySince = 0, lastSent = 0, pauseUntil = 0;
+    let lastQuestion = "", controller = null;
 
     function setStatus(msg, color = "#3b82f6") {
       statusEl.textContent = msg;
@@ -182,8 +93,7 @@ Q: <short summary of the question>`;
         key = entered.trim();
         if (key) {
           localStorage.setItem(STORAGE_KEY, key);
-          halted = false;
-          setStatus("API key saved. Tap Test API to check it.", "#10b981");
+          setStatus("API key saved on this device.", "#10b981");
         } else {
           localStorage.removeItem(STORAGE_KEY);
           setStatus("API key cleared.", "#9ca3af");
@@ -192,37 +102,6 @@ Q: <short summary of the question>`;
       return key;
     }
 
-    // ---- API test: tells you if the problem is the key/model or the camera logic ----
-    async function testApi() {
-      const key = getApiKey();
-      if (!key) return setStatus("Missing API key. Tap Set Key.", "#ef4444");
-      halted = false;
-      setStatus("Testing API...", "#f59e0b");
-      for (let i = thinkIdx; i < THINK_LADDER.length; i++) {
-        try {
-          const res = await fetch(`${BASE}:generateContent`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-            body: JSON.stringify({
-              generationConfig: { maxOutputTokens: 300, thinkingConfig: { thinkingLevel: THINK_LADDER[i] } },
-              contents: [{ parts: [{ text: "Reply with the single word OK" }] }]
-            })
-          });
-          const data = await res.json().catch(() => ({}));
-          if (res.ok) {
-            thinkIdx = i;
-            return setStatus(`API OK. model=${MODEL}, thinking=${THINK_LADDER[i]}. Now tap Start.`, "#10b981");
-          }
-          const msg = data.error?.message || `HTTP ${res.status}`;
-          if (res.status === 400 && /think/i.test(msg) && i < THINK_LADDER.length - 1) continue;
-          return setStatus(`API error ${res.status}: ${msg}`, "#ef4444");
-        } catch (e) {
-          return setStatus(`Network error: ${e.message}`, "#ef4444");
-        }
-      }
-    }
-
-    // ---- Frame analysis ----
     function captureGray() {
       sampleCtx.drawImage(video, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
       const rgba = sampleCtx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data;
@@ -253,88 +132,19 @@ Q: <short summary of the question>`;
       return maxVal;
     }
 
-    // Higher = sharper (less motion blur)
-    function sharpness(g) {
-      let s = 0;
-      for (let y = 1; y < SAMPLE_SIZE; y++) {
-        const r = y * SAMPLE_SIZE;
-        for (let x = 1; x < SAMPLE_SIZE; x++) {
-          const v = g[r + x];
-          s += Math.abs(v - g[r + x - 1]) + Math.abs(v - g[r + x - SAMPLE_SIZE]);
-        }
-      }
-      return s;
-    }
-
-    function resetBest() {
-      if (bestBmp) bestBmp.close();
-      bestBmp = bestGray = null;
-      bestScore = -1;
-    }
-
-    async function keepSharpest(gray) {
-      const score = sharpness(gray);
-      if (score <= bestScore || grabbing) return;
-      grabbing = true;
-      try {
-        const b = await createImageBitmap(video);
-        if (bestBmp) bestBmp.close();
-        bestBmp = b; bestGray = gray; bestScore = score;
-      } catch {}
-      grabbing = false;
-    }
-
-    function bitmapToBase64(bmp) {
-      const scale = Math.min(1, IMG_W / bmp.width);
-      captureCanvas.width = Math.round(bmp.width * scale);
-      captureCanvas.height = Math.round(bmp.height * scale);
-      captureCtx.drawImage(bmp, 0, 0, captureCanvas.width, captureCanvas.height);
-      bmp.close();
-      return captureCanvas.toDataURL("image/jpeg", JPEG_Q).split(",")[1];
-    }
-
-    // ---- Request control ----
-    function abortAll() {
-      inFlight.forEach(c => c.abort());
-      inFlight.clear();
-      currentCtrl = null;
-    }
-
-    function beginCollect(delay = 0) {
-      mode = "collect";
-      collectStart = Date.now() + delay;
-      changeTicks = 0;
-      resetBest();
-    }
-
-    function send() {
-      const bmp = bestBmp;
-      sentGray = bestGray;
-      bestBmp = bestGray = null;
-      bestScore = -1;
-      lastSendTime = Date.now();
-      sentTimes.push(lastSendTime);
-      totalSent++;
-      mode = "wait";
-      changeTicks = 0;
-      scan(bmp);
-    }
-
-    // Got a usable answer (A or SAME): go quiet until the screen differs from what was answered
-    function onResult(same = false) {
-      // SAME means the model confirmed the screen still shows the old question,
-      // so use the newest frame as the reference. This stops shake from re-triggering.
-      refFrame = same && lastGray ? lastGray : sentGray;
-      retries = 0;
-      changeTicks = 0;
-      currentCtrl = null;
-      mode = "watch";
+    function grabImage() {
+      const vw = video.videoWidth || 1280;
+      const vh = video.videoHeight || 720;
+      const scale = Math.min(1, 1024 / vw);
+      captureCanvas.width = Math.round(vw * scale);
+      captureCanvas.height = Math.round(vh * scale);
+      captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+      return captureCanvas.toDataURL("image/jpeg", 0.7).split(",")[1];
     }
 
     // Shows the reply while it is still arriving
-    function render(id, text) {
-      if (!running || id < shownSeq || !text.startsWith("A:")) return;
-      shownSeq = id;
+    function render(text) {
+      if (!running || !text.startsWith("A:")) return;
       const [answer, question] = text.slice(2).split(/\nQ:/);
       aTextEl.textContent = answer.replace(/\nQ?$/, "").trim();
       if (question !== undefined) {
@@ -345,54 +155,50 @@ Q: <short summary of the question>`;
       }
     }
 
-    async function scan(bmp) {
+    // ONE request. No retries. The next request only happens when the screen changes.
+    async function scan() {
       const apiKey = localStorage.getItem(STORAGE_KEY) || "";
-      if (!apiKey) {
-        bmp.close();
-        halted = true;
-        mode = "watch";
-        return setStatus("Missing API key. Tap Set Key.", "#ef4444");
-      }
+      if (!apiKey) return setStatus("Missing API key. Tap Set Key.", "#ef4444");
 
-      const id = ++seq;
-      const controller = new AbortController();
-      currentCtrl = controller;
-      inFlight.add(controller);
-      const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-      setStatus(`Asking model (thinking: ${THINK_LADDER[thinkIdx]})...`, "#f59e0b");
+      busy = true;
+      controller = new AbortController();
+      const myController = controller;
+      const timer = setTimeout(() => myController.abort(), TIMEOUT_MS);
+      setStatus("Reading question...", "#f59e0b");
+
+      const promptText = `Read the question or problem on the screen in this camera image.
+Previous question already answered: ${lastQuestion ? JSON.stringify(lastQuestion) : "NONE"}
+
+Read the whole question and every option before answering. Solve it carefully, then pick the correct option.
+If the question or any option is cut off or too blurry to read, reply NONE. Never guess.
+
+Reply in plain text using exactly one of these:
+NONE
+SAME  (it is the previous question)
+A: <if there are options: only the option letter and its text, like "B) 42". Otherwise one short answer.>
+Q: <short summary of the question>`;
 
       try {
-        const res = await fetch(`${BASE}:streamGenerateContent?alt=sse`, {
-          method: "POST",
-          signal: controller.signal,
-          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-          body: JSON.stringify({
-            generationConfig: {
-              temperature: 0,
-              maxOutputTokens: MAX_OUT_TOKENS,
-              thinkingConfig: { thinkingLevel: THINK_LADDER[thinkIdx] }
-            },
-            contents: [{ parts: [
-              { inline_data: { mime_type: "image/jpeg", data: bitmapToBase64(bmp) } },
-              { text: buildPrompt() }
-            ] }]
-          })
-        });
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`,
+          {
+            method: "POST",
+            signal: myController.signal,
+            headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+            body: JSON.stringify({
+              generationConfig: { thinkingConfig: { thinkingLevel: THINKING } },
+              contents: [{ parts: [
+                { inline_data: { mime_type: "image/jpeg", data: grabImage() } },
+                { text: promptText }
+              ] }]
+            })
+          }
+        );
 
         if (!res.ok) {
+          pauseUntil = Date.now() + (res.status === 429 ? 15000 : 5000);
           const data = await res.json().catch(() => ({}));
-          const msg = data.error?.message || `HTTP ${res.status}`;
-          // Thinking level not supported by this model: step down and try again
-          if (res.status === 400 && /think/i.test(msg) && thinkIdx < THINK_LADDER.length - 1) {
-            thinkIdx++;
-            currentCtrl = null;
-            setStatus(`Thinking level not supported, using "${THINK_LADDER[thinkIdx]}"...`, "#f59e0b");
-            beginCollect();
-            return;
-          }
-          const e = new Error(msg);
-          e.status = res.status;
-          throw e;
+          throw new Error(data.error?.message || `HTTP ${res.status}`);
         }
 
         const reader = res.body.getReader();
@@ -410,93 +216,52 @@ Q: <short summary of the question>`;
             for (const part of chunk.candidates?.[0]?.content?.parts || []) {
               if (!part.thought) text += part.text || "";
             }
-            if (controller === currentCtrl) render(id, text.trimStart());
+            render(text.trimStart());
           }
         }
 
-        if (controller !== currentCtrl || !running) return;
+        if (!running) return;
         const t = text.trim();
         if (t.startsWith("A:")) {
           if (navigator.vibrate) navigator.vibrate(50);
-          setStatus("Answered. Waiting for new content...", "#10b981");
-          onResult();
+          setStatus("Answered. Waiting for the next question...", "#10b981");
         } else if (t.startsWith("SAME")) {
-          setStatus("Same question. Waiting for new content...", "#60a5fa");
-          onResult(true);
-        } else if (retries < MAX_RETRIES) {
-          retries++;
-          currentCtrl = null;
-          setStatus(`Unclear${t ? "" : " (empty reply)"}, retrying (${retries}/${MAX_RETRIES})...`, "#f59e0b");
-          beginCollect(RETRY_GAP_MS);
+          setStatus("Same question. Waiting for the next one...", "#60a5fa");
         } else {
-          setStatus("Can't read it. Hold it in view or move closer.", "#9ca3af");
-          onResult();
+          setStatus("No clear question. Hold steady on it, or tap the answer box.", "#9ca3af");
         }
       } catch (err) {
-        if (controller !== currentCtrl || !running) return;
-        const timeout = err.name === "AbortError";
-        const s = err.status;
-        currentCtrl = null;
-        changeTicks = 0;
-        mode = "watch";
-        if (s === 400 || s === 401 || s === 403 || s === 404) {
-          halted = true;   // key/model problem: stop looping, tell the user
-          setStatus(`API error ${s}: ${err.message}. Fix it, then tap Test API.`, "#ef4444");
-        } else if (s === 429) {
-          pauseUntil = Date.now() + 10000;
-          refFrame = null;
-          setStatus("Rate limited (429). Pausing 10 s...", "#ef4444");
-        } else {
-          pauseUntil = Date.now() + 2000;
-          refFrame = null;
-          setStatus(timeout ? "Timed out, will retry." : `Error: ${err.message}`, "#ef4444");
+        if (running) {
+          const msg = err.name === "AbortError" ? "timed out" : err.message;
+          setStatus(`Error: ${msg}`, "#ef4444");
         }
       } finally {
         clearTimeout(timer);
-        inFlight.delete(controller);
+        busy = false;
       }
     }
 
-    // ---- Main loop ----
-    async function watchTick() {
-      if (!running || halted || video.readyState < 2) return;
+    // Send only when: not busy, camera steady, and the screen is different from the last sent frame
+    function watchTick() {
+      if (!running || video.readyState < 2) return;
       const now = Date.now();
-      const gray = captureGray();
-      const motion = prevGray ? maxTileDiff(gray, prevGray) : 999;
-      prevGray = lastGray = gray;
-      if (motion > STEADY_DIFF) steadySince = now;      // still moving
-      lastDetail = sharpness(gray);                      // low = blank wall, no text
-      sentTimes = sentTimes.filter(t => now - t < 60000);
 
-      if (mode === "watch") {
-        lastDiff = refFrame ? maxTileDiff(gray, refFrame) : 999;
-        changeTicks = lastDiff > CHANGE_THRESHOLD ? changeTicks + 1 : 0;
-        const settled = now - steadySince >= SETTLE_MS;
-        const hasDetail = lastDetail >= MIN_DETAIL;
-        const underCap = sentTimes.length < MAX_PER_MIN;
-        const wantSend = forceSend || (changeTicks >= CHANGE_TICKS && settled && hasDetail);
-        if (wantSend && underCap && now >= pauseUntil && now - lastSendTime >= MIN_GAP_MS) {
-          forceSend = false;
-          retries = 0;
-          beginCollect();
-          setStatus("New content, capturing...", "#f59e0b");
-        }
-      }
+      const curr = captureGray();
+      const motion = prevGray ? maxTileDiff(curr, prevGray) : 99;
+      prevGray = curr;
+      if (motion > STEADY_DIFF) steadySince = now;
 
-      if (mode === "collect") {
-        if (now >= collectStart) await keepSharpest(gray);
-        if (mode === "collect" && now >= collectStart + COLLECT_MS && bestBmp) send();
-      }
+      if (busy || now < pauseUntil || now - lastSent < MIN_GAP_MS) return;
+      if (now - steadySince < SETTLE_MS) return;
 
-      // mode "wait": do nothing, let the request finish. After the answer the loop
-      // compares the screen to the answered frame and only sends again if it differs.
+      const changed = !sentFrame || maxTileDiff(curr, sentFrame) > CHANGE_THRESHOLD;
+      if (!changed) return;
 
-      if (++tickN % 5 === 0) {
-        dbgEl.textContent = `mode=${mode}  diff=${lastDiff === 999 ? "-" : lastDiff.toFixed(1)}  need>${CHANGE_THRESHOLD}  retries=${retries}  sent=${totalSent} (${sentTimes.length}/min)  detail=${Math.round(lastDetail / 1000)}k (min ${MIN_DETAIL / 1000}k)  thinking=${THINK_LADDER[thinkIdx]}`;
-      }
+      sentFrame = curr;     // remember it even if the reply is NONE or an error, so nothing is retried
+      lastSent = now;
+      scan();
     }
 
-    // ---- Camera ----
     async function requestWakeLock() {
       if ("wakeLock" in navigator) {
         try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
@@ -512,11 +277,7 @@ Q: <short summary of the question>`;
       try {
         setStatus("Starting rear camera...");
         stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: "environment" },
-            width: { ideal: 1920 }, height: { ideal: 1080 },
-            frameRate: { ideal: 60 }
-          },
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false
         });
         video.srcObject = stream;
@@ -530,10 +291,10 @@ Q: <short summary of the question>`;
         await requestWakeLock();
 
         running = true;
-        halted = false;
-        mode = "watch"; refFrame = sentGray = null; changeTicks = 0; retries = 0;
-        resetBest(); currentCtrl = null; pauseUntil = lastSendTime = 0; lastQuestion = "";
-        prevGray = lastGray = null; steadySince = 0; sentTimes = []; totalSent = 0; forceSend = false;
+        busy = false;
+        prevGray = sentFrame = null;
+        steadySince = lastSent = pauseUntil = 0;
+        lastQuestion = "";
         toggleBtn.textContent = "Stop";
         toggleBtn.classList.add("stop");
         setStatus("Watching...");
@@ -546,12 +307,11 @@ Q: <short summary of the question>`;
     function stop() {
       running = false;
       clearInterval(loopTimer);
-      abortAll();
-      resetBest();
-      mode = "watch";
+      if (controller) controller.abort();
       if (stream) stream.getTracks().forEach(t => t.stop());
       if (wakeLock) wakeLock.release().catch(() => {});
       stream = wakeLock = null;
+      busy = false;
       toggleBtn.textContent = "Start";
       toggleBtn.classList.remove("stop");
       setStatus("Stopped.", "#9ca3af");
@@ -561,10 +321,9 @@ Q: <short summary of the question>`;
       if (running && document.visibilityState === "visible") requestWakeLock();
     });
     keyBtn.addEventListener("click", () => getApiKey(true));
-    testBtn.addEventListener("click", testApi);
     toggleBtn.addEventListener("click", () => (running ? stop() : start()));
-    // Tap the answer card to force one fresh read of whatever is in view (ignores the detail check)
-    $("answerCard").addEventListener("click", () => { lastQuestion = ""; forceSend = true; });
+    // Tap the answer box to read the current screen again
+    $("answerCard").addEventListener("click", () => { sentFrame = null; lastQuestion = ""; });
   </script>
 </body>
 </html>
