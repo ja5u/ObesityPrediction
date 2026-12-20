@@ -22,9 +22,9 @@
       width: 100%; height: 24vh; border-radius: 10px;
       overflow: hidden; background: #000; border: 1px solid #1f2937;
     }
-    video { width: 100%; height: 100%; object-fit: contain; display: block; }
+    video { width: 100%; height: 100%; object-fit: cover; display: block; }
     #status {
-      font-size: 13px; padding: 8px 12px; border-radius: 8px;
+      overflow-wrap: anywhere; white-space: pre-line; font-size: 13px; padding: 8px 12px; border-radius: 8px;
       background: #111827; border-left: 4px solid #3b82f6; color: #93c5fd;
     }
     #answerCard {
@@ -45,7 +45,7 @@
   </div>
 
   <div id="camBox"><video id="video" autoplay playsinline muted></video></div>
-  <div id="status">Tap Start for instant detection.</div>
+  <div id="status">v2 · Center one question and tap Start.</div>
 
   <div id="answerCard">
     <div id="qText">Waiting for question...</div>
@@ -76,7 +76,7 @@
     const inFlight = new Set();
 
     function setStatus(msg, color = "#3b82f6") {
-      statusEl.textContent = msg;
+      statusEl.textContent = "v2 · " + msg;
       statusEl.style.borderLeftColor = color;
     }
 
@@ -97,8 +97,16 @@
       return key;
     }
 
+    // Match the centered object-fit: cover preview, including portrait cameras.
+    function previewCrop() {
+      const w = video.videoWidth, h = video.videoHeight;
+      const ratio = video.clientWidth / video.clientHeight || w / h;
+      const cw = Math.min(w, h * ratio), ch = Math.min(h, w / ratio);
+      return [(w - cw) / 2, (h - ch) / 2, cw, ch];
+    }
+
     function captureGray() {
-      sampleCtx.drawImage(video, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
+      sampleCtx.drawImage(video, ...previewCrop(), 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
       const rgba = sampleCtx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data;
       const gray = new Float32Array(SAMPLE_SIZE * SAMPLE_SIZE);
       let sum = 0;
@@ -128,12 +136,12 @@
     }
 
     function grabImage() {
-      const vw = video.videoWidth || 1280;
-      const vh = video.videoHeight || 720;
+      const crop = previewCrop();
+      const [, , vw, vh] = crop;
       const scale = Math.min(1, 1440 / Math.max(vw, vh));
       captureCanvas.width = Math.round(vw * scale);
       captureCanvas.height = Math.round(vh * scale);
-      captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
+      captureCtx.drawImage(video, ...crop, 0, 0, captureCanvas.width, captureCanvas.height);
       return captureCanvas.toDataURL("image/jpeg", 0.85).split(",")[1];
     }
 
@@ -159,7 +167,7 @@
         const data = line.slice(5).trim();
         if (!data || data === "[DONE]") return;
         const chunk = JSON.parse(data);
-        if (chunk.error) throw new Error(chunk.error.message);
+        if (chunk.error) throw Object.assign(new Error(chunk.error.message), { code: chunk.error.code });
         if (chunk.promptFeedback?.blockReason) throw new Error(chunk.promptFeedback.blockReason);
         const candidate = chunk.candidates?.[0];
         if (candidate?.finishReason) {
@@ -170,7 +178,7 @@
           if (!part.thought) text += part.text || "";
         }
         const reply = parseReply(text);
-        if (reply?.answer && active()) {
+        if (reply?.answer && active() && changedSince === null && !document.hidden) {
           aTextEl.textContent = reply.answer;
           qTextEl.textContent = "Receiving answer…";
         }
@@ -190,7 +198,40 @@
       return reply;
     }
 
+    let scanningFrame = null, changedSince = null, waitingSince = null;
+
+    // Compare coarse brightness blocks to tolerate small movements of individual letters.
+    function sceneChanged(a, b) {
+      let peak = 0, total = 0;
+      for (let y = 0; y < SAMPLE_SIZE; y += 8) {
+        for (let x = 0; x < SAMPLE_SIZE; x += 8) {
+          let diff = 0;
+          for (let j = 0; j < 8; j++) {
+            const offset = (y + j) * SAMPLE_SIZE + x;
+            for (let i = offset; i < offset + 8; i++) diff += a[i] - b[i];
+          }
+          const delta = Math.abs(diff) / 64;
+          total += delta;
+          peak = Math.max(peak, delta);
+        }
+      }
+      return total / (SAMPLE_SIZE / 8) ** 2 > 7 || peak > 55 ||
+        (peak > 18 && maxTileDiff(a, b) > 16);
+    }
+
+    function invalidateView() {
+      session++;
+      inFlight.forEach(c => c.abort());
+      busy = false;
+      scanningFrame = lastSentFrame = changedSince = waitingSince = null;
+      aTextEl.textContent = "";
+      qTextEl.textContent = "Center one question and hold steady.";
+      setStatus("View changed. Waiting for a clear frame…");
+    }
+
     async function scan(frame) {
+      scanningFrame = frame;
+      waitingSince = changedSince = null;
       const run = session;
       const active = () => running && session === run;
       busy = true;
@@ -220,10 +261,10 @@
               generationConfig: { thinkingConfig: { thinkingLevel: "minimal" } },
               contents: [{ parts: [
                 { inline_data: { mime_type: "image/jpeg", data: grabImage() } },
-                { text: `Read the visible question. If it is missing, cut off or blurry, reply only NONE.
+                { text: `Solve only the question nearest the center. Ignore fragments of neighboring questions, prior selections and feedback. Read all relevant code and table rows carefully. If essential information is missing or blurry, reply only NONE. Do not guess option letters.
 Otherwise use plain text in this format:
-A: <direct answer, including option letter and text for MCQ, then one short sentence why>
-Q: <short summary of the question>` }
+A: <direct answer, include the option letter only if visible, then one short sentence why>
+Q: <question number if shown and a distinctive detail such as the SQL clause>` }
               ] }]
             })
           }
@@ -239,12 +280,16 @@ Q: <short summary of the question>` }
         }
         const reply = await readReply(res, active);
         if (!active()) return;
+        if (document.hidden || video.readyState < 2 || sceneChanged(captureGray(), frame)) {
+          invalidateView();
+          return;
+        }
         failures = 0;
         lastSentFrame = frame;
         unreadable = !!reply.none;
         if (reply.none) {
           qTextEl.textContent = "Fit the whole question in view and hold steady.";
-          setStatus("No readable question. Watching for changes…");
+          setStatus("No readable question. Adjust the view or tap Rescan.");
         } else {
           qTextEl.textContent = reply.question ? "Q: " + reply.question : "";
           aTextEl.textContent = reply.answer;
@@ -253,15 +298,22 @@ Q: <short summary of the question>` }
         }
       } catch (err) {
         if (!active()) return;
+        status = Number(err.code) >= 400 ? Number(err.code) : status;
         const reason = controller.signal.aborted ? "Timed out after 30 seconds" :
           (status >= 400 ? "HTTP " + status + " · " : "") + err.message;
         aTextEl.textContent = "";
         qTextEl.textContent = "No complete answer received.";
-        if ((status >= 400 && status < 500 && ![408, 429].includes(status)) || ++failures > 4) {
+        if (status === 429 || status === 402 || /billing|quota|resource.exhausted|out of credits|rate limit/i.test(reason)) {
+          stop();
+          const hint = wait > 0 ? " Wait at least " + Math.ceil(wait / 1000) + "s before trying again." : "";
+          setStatus("Scanning stopped. Check Gemini usage." + hint + " " + reason, "#ef4444");
+          return;
+        }
+        if ((status >= 400 && status < 500 && status !== 408) || ++failures > 4) {
           stop();
           return setStatus(reason + " · Scanning stopped. Tap Start to try again.", "#ef4444");
         }
-        const delay = Math.max(wait, (status === 429 ? 15000 : 2500) * 2 ** (failures - 1));
+        const delay = Math.max(wait, 2500 * 2 ** (failures - 1));
         pauseUntil = retryAt = Date.now() + delay;
         setStatus(reason + " · Retrying in " + Math.ceil(delay / 1000) + "s.", "#f59e0b");
       } finally {
@@ -270,6 +322,7 @@ Q: <short summary of the question>` }
         inFlight.delete(controller);
         if (active()) {
           busy = false;
+          scanningFrame = null;
           retryBtn.disabled = Date.now() < pauseUntil;
         }
       }
@@ -277,8 +330,8 @@ Q: <short summary of the question>` }
 
     function watchTick() {
       const now = Date.now();
-      if (!running || busy || document.hidden || now < pauseUntil) return;
-      retryBtn.disabled = false;
+      if (!running || document.hidden || now < pauseUntil) return;
+      retryBtn.disabled = busy;
       if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
         setStatus("Waiting for camera frames…");
         return;
@@ -289,9 +342,20 @@ Q: <short summary of the question>` }
           previousFrame = frame;
           stableSince = now;
         }
-        const changed = !lastSentFrame || maxTileDiff(frame, lastSentFrame) > CHANGE_THRESHOLD;
-        if (manual || (now - stableSince >= 400 && now - lastSentTime >= 2500 &&
-            (changed || retryAt || (unreadable && now - lastSentTime >= 15000)))) {
+        const reference = scanningFrame || lastSentFrame;
+        if (reference && sceneChanged(frame, reference)) {
+          changedSince ??= now;
+          if (!manual && now - changedSince < 180) return;
+          invalidateView();
+          retryBtn.disabled = false;
+        } else {
+          changedSince = null;
+        }
+        if (busy) return;
+        if (lastSentFrame && !retryAt && !manual) return;
+        waitingSince ??= now;
+        if (manual || ((now - stableSince >= 400 || now - waitingSince >= 1600) &&
+            now - lastSentTime >= 2500)) {
           scan(frame);
         } else if (retryAt && now >= retryAt) {
           setStatus("Ready to retry. Hold steady or tap Rescan.");
@@ -336,7 +400,7 @@ Q: <short summary of the question>` }
         running = true;
         lastSentFrame = null;
         lastSentTime = pauseUntil = 0;
-        previousFrame = null;
+        scanningFrame = waitingSince = changedSince = previousFrame = null;
         retryAt = failures = 0;
         busy = unreadable = manual = false;
         retryBtn.disabled = false;
@@ -361,6 +425,8 @@ Q: <short summary of the question>` }
 
     function stop() {
       session++;
+      aTextEl.textContent = "";
+      qTextEl.textContent = "Waiting for question…";
       retryBtn.disabled = true;
       running = false;
       clearInterval(loopTimer);
