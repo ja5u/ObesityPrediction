@@ -55,14 +55,19 @@
     const MODEL = "gemini-3.5-flash-lite";
     const STORAGE_KEY = "gemini_api_key";
 
+    // ---- Tuning ----
     const SAMPLE_SIZE = 96;
     const GRID = 6;
-    const TICK_MS = 100;          // Check the camera 10 times per second
-    const CHANGE_THRESHOLD = 7;   // Screen change that triggers a scan
-    const CHANGE_GAP_MS = 350;    // Minimum gap between scans when the screen changes
-    const IDLE_GAP_MS = 1200;     // Rescan interval when nothing changes
-    const MAX_IN_FLIGHT = 2;      // Don't wait for the previous reply
+    const TICK_MS = 40;            // camera checks per second = 25
+    const CHANGE_THRESHOLD = 9;    // how different = "new content" (raise if it triggers on shake)
+    const CHANGE_TICKS = 2;        // must differ this many ticks in a row
+    const COLLECT_MS = 150;        // pick the sharpest frame inside this window
+    const MIN_GAP_MS = 400;        // minimum gap between sends
+    const RETRY_GAP_MS = 500;      // wait before retrying an unreadable frame
+    const MAX_RETRIES = 3;
     const TIMEOUT_MS = 8000;
+    const IMG_W = 1280;            // bigger = more accurate text reading
+    const JPEG_Q = 0.8;
 
     const $ = id => document.getElementById(id);
     const toggleBtn = $("toggleBtn"), keyBtn = $("keyBtn"), video = $("video");
@@ -74,10 +79,15 @@
     const captureCanvas = document.createElement("canvas");
     const captureCtx = captureCanvas.getContext("2d");
 
+    // ---- State ----
     let running = false, stream = null, wakeLock = null, loopTimer = null;
-    let lastSentFrame = null, lastSentTime = 0, pauseUntil = 0;
-    let lastQuestion = "", seq = 0, shownSeq = 0;
+    let pauseUntil = 0, lastQuestion = "", seq = 0, shownSeq = 0;
     const inFlight = new Set();
+
+    let mode = "watch";   // watch | collect | wait
+    let refFrame = null, sentGray = null, changeTicks = 0, collectStart = 0, retries = 0;
+    let bestBmp = null, bestGray = null, bestScore = -1, grabbing = false;
+    let currentCtrl = null, lastSendTime = 0;
 
     function setStatus(msg, color = "#3b82f6") {
       statusEl.textContent = msg;
@@ -101,6 +111,7 @@
       return key;
     }
 
+    // ---- Frame analysis ----
     function captureGray() {
       sampleCtx.drawImage(video, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
       const rgba = sampleCtx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data;
@@ -131,14 +142,78 @@
       return maxVal;
     }
 
-    function grabImage() {
-      const vw = video.videoWidth || 1280;
-      const vh = video.videoHeight || 720;
-      const scale = Math.min(1, 1024 / vw);
-      captureCanvas.width = Math.round(vw * scale);
-      captureCanvas.height = Math.round(vh * scale);
-      captureCtx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height);
-      return captureCanvas.toDataURL("image/jpeg", 0.7).split(",")[1];
+    // Higher = sharper (less motion blur)
+    function sharpness(g) {
+      let s = 0;
+      for (let y = 1; y < SAMPLE_SIZE; y++) {
+        const r = y * SAMPLE_SIZE;
+        for (let x = 1; x < SAMPLE_SIZE; x++) {
+          const v = g[r + x];
+          s += Math.abs(v - g[r + x - 1]) + Math.abs(v - g[r + x - SAMPLE_SIZE]);
+        }
+      }
+      return s;
+    }
+
+    function resetBest() {
+      if (bestBmp) bestBmp.close();
+      bestBmp = bestGray = null;
+      bestScore = -1;
+    }
+
+    async function keepSharpest(gray) {
+      const score = sharpness(gray);
+      if (score <= bestScore || grabbing) return;
+      grabbing = true;
+      try {
+        const b = await createImageBitmap(video);
+        if (bestBmp) bestBmp.close();
+        bestBmp = b; bestGray = gray; bestScore = score;
+      } catch {}
+      grabbing = false;
+    }
+
+    function bitmapToBase64(bmp) {
+      const scale = Math.min(1, IMG_W / bmp.width);
+      captureCanvas.width = Math.round(bmp.width * scale);
+      captureCanvas.height = Math.round(bmp.height * scale);
+      captureCtx.drawImage(bmp, 0, 0, captureCanvas.width, captureCanvas.height);
+      bmp.close();
+      return captureCanvas.toDataURL("image/jpeg", JPEG_Q).split(",")[1];
+    }
+
+    // ---- Request control ----
+    function abortAll() {
+      inFlight.forEach(c => c.abort());
+      inFlight.clear();
+      currentCtrl = null;
+    }
+
+    function beginCollect(delay = 0) {
+      mode = "collect";
+      collectStart = Date.now() + delay;
+      changeTicks = 0;
+      resetBest();
+    }
+
+    function send() {
+      const bmp = bestBmp;
+      sentGray = bestGray;
+      bestBmp = bestGray = null;
+      bestScore = -1;
+      lastSendTime = Date.now();
+      mode = "wait";
+      changeTicks = 0;
+      scan(bmp);
+    }
+
+    // Got a usable answer (A or SAME): go quiet until content changes
+    function onResult() {
+      refFrame = sentGray;
+      retries = 0;
+      changeTicks = 0;
+      currentCtrl = null;
+      mode = "watch";
     }
 
     // Shows the reply while it is still arriving
@@ -155,21 +230,32 @@
       }
     }
 
-    async function scan() {
+    async function scan(bmp) {
       const apiKey = localStorage.getItem(STORAGE_KEY) || "";
-      if (!apiKey) return setStatus("Missing API key. Tap Set Key.", "#ef4444");
+      if (!apiKey) {
+        bmp.close();
+        mode = "watch";
+        pauseUntil = Date.now() + 3000;
+        return setStatus("Missing API key. Tap Set Key.", "#ef4444");
+      }
 
       const id = ++seq;
       const controller = new AbortController();
+      currentCtrl = controller;
       inFlight.add(controller);
       const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
-      const promptText = `Read the question or problem on the screen in this camera image.
+      const promptText = `A moving camera is pointed at a screen. Read the question or problem on it.
 Previous question already answered: ${lastQuestion ? JSON.stringify(lastQuestion) : "NONE"}
 
-Reply in plain text using exactly one of these:
-NONE  (no question, or it is cut off or too blurry to read reliably)
-SAME  (it is the previous question)
+Rules:
+- Read the FULL question and ALL options before answering. Be exact with numbers, units and code.
+- If any part of the question or options is cut off, blurry or unreadable, reply NONE. Never guess.
+- If it is the same question as the previous one, reply SAME.
+
+Reply in plain text using exactly one of:
+NONE
+SAME
 A: <direct answer; for MCQ the option letter and text, then 1 short sentence why>
 Q: <short summary of the question>`;
 
@@ -181,9 +267,13 @@ Q: <short summary of the question>`;
             signal: controller.signal,
             headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
             body: JSON.stringify({
-              generationConfig: { thinkingConfig: { thinkingLevel: "minimal" } },
+              generationConfig: {
+                temperature: 0,
+                maxOutputTokens: 400,
+                thinkingConfig: { thinkingLevel: "low" }   // "minimal" = faster, "low" = more accurate
+              },
               contents: [{ parts: [
-                { inline_data: { mime_type: "image/jpeg", data: grabImage() } },
+                { inline_data: { mime_type: "image/jpeg", data: bitmapToBase64(bmp) } },
                 { text: promptText }
               ] }]
             })
@@ -211,41 +301,78 @@ Q: <short summary of the question>`;
             for (const part of chunk.candidates?.[0]?.content?.parts || []) {
               if (!part.thought) text += part.text || "";
             }
-            render(id, text.trimStart());
+            if (controller === currentCtrl) render(id, text.trimStart());
           }
         }
 
-        if (!running || id < shownSeq) return;
-        if (text.trim().startsWith("A:")) {
+        if (controller !== currentCtrl || !running) return;   // superseded by newer scene
+        const t = text.trim();
+        if (t.startsWith("A:")) {
           if (navigator.vibrate) navigator.vibrate(50);
-          setStatus("Answered. Watching for the next question...", "#10b981");
+          setStatus("Answered. Waiting for new content...", "#10b981");
+          onResult();
+        } else if (t.startsWith("SAME")) {
+          setStatus("Same question. Waiting for new content...", "#60a5fa");
+          onResult();
+        } else if (retries < MAX_RETRIES) {
+          retries++;
+          currentCtrl = null;
+          setStatus(`Unclear, retrying (${retries}/${MAX_RETRIES})...`, "#f59e0b");
+          beginCollect(RETRY_GAP_MS);
         } else {
-          setStatus("Watching...", "#60a5fa");
+          setStatus("Can't read it. Hold it in view or move closer.", "#9ca3af");
+          onResult();   // stop retrying until the content changes
         }
       } catch (err) {
-        if (running && err.name !== "AbortError") setStatus(`Error: ${err.message}`, "#ef4444");
+        if (controller !== currentCtrl || !running) return;
+        setStatus(`Error: ${err.name === "AbortError" ? "timeout" : err.message}`, "#ef4444");
+        currentCtrl = null;
+        refFrame = null;
+        changeTicks = 0;
+        mode = "watch";
+        pauseUntil = Math.max(pauseUntil, Date.now() + 2000);
       } finally {
         clearTimeout(timer);
         inFlight.delete(controller);
       }
     }
 
-    function watchTick() {
+    // ---- Main loop ----
+    async function watchTick() {
+      if (!running || video.readyState < 2) return;
       const now = Date.now();
-      if (!running || video.readyState < 2 || now < pauseUntil || inFlight.size >= MAX_IN_FLIGHT) return;
+      const gray = captureGray();
 
-      const since = now - lastSentTime;
-      if (since < CHANGE_GAP_MS) return;
+      if (mode === "watch") {
+        const changed = !refFrame || maxTileDiff(gray, refFrame) > CHANGE_THRESHOLD;
+        changeTicks = changed ? changeTicks + 1 : 0;
+        if (changeTicks >= CHANGE_TICKS && now >= pauseUntil && now - lastSendTime >= MIN_GAP_MS) {
+          retries = 0;
+          beginCollect();
+          setStatus("New content, capturing...", "#f59e0b");
+        }
+      }
 
-      const curr = captureGray();
-      const changed = !lastSentFrame || maxTileDiff(curr, lastSentFrame) > CHANGE_THRESHOLD;
-      if (changed || since >= IDLE_GAP_MS) {
-        lastSentFrame = curr;
-        lastSentTime = now;
-        scan();
+      if (mode === "collect") {
+        if (now >= collectStart) await keepSharpest(gray);
+        if (mode === "collect" && now >= collectStart + COLLECT_MS && bestBmp) send();
+        return;
+      }
+
+      if (mode === "wait") {
+        // Scene really changed while waiting: drop the old request, start over
+        const changed = sentGray && maxTileDiff(gray, sentGray) > CHANGE_THRESHOLD * 1.5;
+        changeTicks = changed ? changeTicks + 1 : 0;
+        if (changeTicks >= CHANGE_TICKS + 1) {
+          abortAll();
+          retries = 0;
+          beginCollect();
+          setStatus("Scene changed, recapturing...", "#f59e0b");
+        }
       }
     }
 
+    // ---- Camera ----
     async function requestWakeLock() {
       if ("wakeLock" in navigator) {
         try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
@@ -261,7 +388,11 @@ Q: <short summary of the question>`;
       try {
         setStatus("Starting rear camera...");
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1920 }, height: { ideal: 1080 },
+            frameRate: { ideal: 60 }
+          },
           audio: false
         });
         video.srcObject = stream;
@@ -270,14 +401,13 @@ Q: <short summary of the question>`;
         const track = stream.getVideoTracks()[0];
         const caps = track.getCapabilities ? track.getCapabilities() : {};
         if (caps.focusMode?.includes("continuous")) {
-          await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+          try { await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }); } catch {}
         }
         await requestWakeLock();
 
         running = true;
-        lastSentFrame = null;
-        lastSentTime = pauseUntil = 0;
-        lastQuestion = "";
+        mode = "watch"; refFrame = sentGray = null; changeTicks = 0; retries = 0;
+        resetBest(); currentCtrl = null; pauseUntil = lastSendTime = 0; lastQuestion = "";
         toggleBtn.textContent = "Stop";
         toggleBtn.classList.add("stop");
         setStatus("Watching...");
@@ -290,7 +420,9 @@ Q: <short summary of the question>`;
     function stop() {
       running = false;
       clearInterval(loopTimer);
-      inFlight.forEach(c => c.abort());
+      abortAll();
+      resetBest();
+      mode = "watch";
       if (stream) stream.getTracks().forEach(t => t.stop());
       if (wakeLock) wakeLock.release().catch(() => {});
       stream = wakeLock = null;
@@ -304,6 +436,8 @@ Q: <short summary of the question>`;
     });
     keyBtn.addEventListener("click", () => getApiKey(true));
     toggleBtn.addEventListener("click", () => (running ? stop() : start()));
+    // Tap the answer card to force a fresh read of whatever is in view
+    $("answerCard").addEventListener("click", () => { refFrame = null; lastQuestion = ""; });
   </script>
 </body>
 </html>
