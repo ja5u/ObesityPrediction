@@ -33,7 +33,7 @@
       overflow-y: auto;
     }
     #qText { font-size: 13px; color: #9ca3af; border-bottom: 1px solid #1f2937; padding-bottom: 8px; }
-    #aText { font-size: 20px; font-weight: 700; color: #4ade80; line-height: 1.45; white-space: pre-wrap; }
+    #aText { font-size: 28px; font-weight: 700; color: #4ade80; line-height: 1.4; white-space: pre-wrap; word-break: break-word; }
   </style>
 </head>
 <body>
@@ -56,6 +56,8 @@
     const STORAGE_KEY = "gemini_api_key";
 
     // ---- Tuning ----
+    const THINKING = "medium";     // "minimal" fastest, "low", "medium", "high" most accurate
+    const MAX_OUT_TOKENS = 2000;   // thinking tokens count here, keep it high
     const SAMPLE_SIZE = 96;
     const GRID = 6;
     const TICK_MS = 40;            // camera checks per second = 25
@@ -65,7 +67,7 @@
     const MIN_GAP_MS = 400;        // minimum gap between sends
     const RETRY_GAP_MS = 500;      // wait before retrying an unreadable frame
     const MAX_RETRIES = 3;
-    const TIMEOUT_MS = 8000;
+    const TIMEOUT_MS = 25000;      // longer because the model now thinks before answering
     const IMG_W = 1280;            // bigger = more accurate text reading
     const JPEG_Q = 0.8;
 
@@ -88,6 +90,72 @@
     let refFrame = null, sentGray = null, changeTicks = 0, collectStart = 0, retries = 0;
     let bestBmp = null, bestGray = null, bestScore = -1, grabbing = false;
     let currentCtrl = null, lastSendTime = 0;
+
+    // ---- Prompt ----
+    function buildPrompt() {
+      return `You are an expert exam solver. A live camera is pointed at a screen showing an assessment. Your answers are used as the answer key, so accuracy matters more than anything else.
+Previous question already answered: ${lastQuestion ? JSON.stringify(lastQuestion) : "NONE"}
+
+SCREEN-READING RULES
+- The image may be blurry, tilted, glared or partly visible. Read only what is clearly visible.
+- If any part of the question, any option, or any code line is cut off or unreadable, reply NONE. Never guess missing text.
+- If it is the same question as the previous one, reply SAME. Never answer the same question twice.
+- If the screen shows a question that is only partly in view, reply NONE and wait for a better frame.
+- Never invent options, numbers or code that are not on the screen.
+
+HOW TO SOLVE (all question types)
+1. Read the full question, every option, all numbers, units, code and tables.
+2. Identify the type, then solve it yourself BEFORE looking at the options. Match your result to an option.
+3. If no option matches, redo the work. Watch for traps: NOT, EXCEPT, incorrect, minimum, at least.
+4. Verify a second way: substitute back, test small values, or eliminate the other options.
+5. Never pick an answer because it looks familiar. Never guess.
+
+QUANTITATIVE APTITUDE
+- Identify the topic (percentage, ratio, profit/loss, time and work, speed/distance, interest, average, mixtures, permutation/combination, probability, series, algebra).
+- Write the equation, solve with exact arithmetic, keep fractions exact until the end, check units, and substitute back.
+- Traps: simple vs compound interest, "increase by" vs "increase to", successive percentages.
+
+LOGICAL REASONING
+- Series: test differences, ratios, squares, alternating and position-based rules.
+- Arrangements and puzzles: build a table, apply every clue, confirm no clue is broken.
+- Syllogisms: use only the given statements, not real-world knowledge. Check each conclusion separately.
+- Blood relations and directions: draw the tree or path step by step.
+
+CS FUNDAMENTALS (OS, DBMS, Networks, OOP)
+- Use standard textbook behavior.
+- OS: scheduling (draw the Gantt chart), deadlock, paging (trace every reference), semaphores.
+- DBMS: find candidate keys before normal forms, trace SQL on the given data, ACID, joins.
+- Networks: OSI/TCP-IP layers, ports, subnetting (calculate exactly), HTTP codes.
+- OOP: follow the language named in the question.
+- For "which is TRUE/FALSE", check every option.
+
+DATA STRUCTURES AND ALGORITHMS
+- Complexity: count loops and recursion, take the dominant term, check best/average/worst as asked.
+- Trees and sorting: simulate step by step on the given input. Watch BST rules, height vs depth, stability.
+- Arrays and strings: watch off-by-one errors and 0-based vs 1-based indexing.
+
+PROGRAMMING AND CODE OUTPUT
+- Trace the code line by line with variable values. Never guess the output.
+- Watch for integer division, precedence, pre/post increment, short-circuit evaluation, scope, pass by value vs reference, overflow, missing break.
+- If the code has a compile error or undefined behavior and that option exists, choose it.
+- Use the exact rules of the language shown.
+
+CODING CHALLENGE
+- Restate the input, output and constraints, pick an algorithm that fits, dry-run the sample by hand, and check edge cases.
+- Give the final code only, compact, in the language shown (default to the most common one).
+
+WORK ATTITUDE (situational judgment)
+- Choose the option showing ownership, honesty, teamwork, clear communication, a learning mindset, professionalism and respect for rules.
+- Prefer constructive action and proper escalation. Avoid ignoring the problem, blaming others, hiding mistakes or breaking rules.
+- For "best" and "worst", rank by that standard.
+
+OUTPUT FORMAT
+Reply in plain text using exactly one of:
+NONE
+SAME
+A: <one short answer. If there are options, only the letter and its text, like "B) 42". No explanation. For code, only the code.>
+Q: <short summary of the question>`;
+    }
 
     function setStatus(msg, color = "#3b82f6") {
       statusEl.textContent = msg;
@@ -245,20 +313,6 @@
       inFlight.add(controller);
       const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
-      const promptText = `A moving camera is pointed at a screen. Read the question or problem on it.
-Previous question already answered: ${lastQuestion ? JSON.stringify(lastQuestion) : "NONE"}
-
-Rules:
-- Read the FULL question and ALL options before answering. Be exact with numbers, units and code.
-- If any part of the question or options is cut off, blurry or unreadable, reply NONE. Never guess.
-- If it is the same question as the previous one, reply SAME.
-
-Reply in plain text using exactly one of:
-NONE
-SAME
-A: <direct answer; for MCQ the option letter and text, then 1 short sentence why>
-Q: <short summary of the question>`;
-
       try {
         const res = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`,
@@ -269,12 +323,12 @@ Q: <short summary of the question>`;
             body: JSON.stringify({
               generationConfig: {
                 temperature: 0,
-                maxOutputTokens: 400,
-                thinkingConfig: { thinkingLevel: "low" }   // "minimal" = faster, "low" = more accurate
+                maxOutputTokens: MAX_OUT_TOKENS,
+                thinkingConfig: { thinkingLevel: THINKING }
               },
               contents: [{ parts: [
                 { inline_data: { mime_type: "image/jpeg", data: bitmapToBase64(bmp) } },
-                { text: promptText }
+                { text: buildPrompt() }
               ] }]
             })
           }
