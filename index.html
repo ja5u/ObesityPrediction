@@ -26,7 +26,6 @@
     #status {
       font-size: 13px; padding: 8px 12px; border-radius: 8px;
       background: #111827; border-left: 4px solid #3b82f6; color: #93c5fd;
-      word-break: break-word;
     }
     #answerCard {
       flex: 1; padding: 16px; border-radius: 10px; background: #111827;
@@ -34,7 +33,7 @@
       overflow-y: auto;
     }
     #qText { font-size: 13px; color: #9ca3af; border-bottom: 1px solid #1f2937; padding-bottom: 8px; }
-    #aText { font-size: 28px; font-weight: 700; color: #4ade80; line-height: 1.4; white-space: pre-wrap; word-break: break-word; }
+    #aText { font-size: 20px; font-weight: 700; color: #4ade80; line-height: 1.45; white-space: pre-wrap; }
   </style>
 </head>
 <body>
@@ -45,7 +44,7 @@
   </div>
 
   <div id="camBox"><video id="video" autoplay playsinline muted></video></div>
-  <div id="status">Tap Start. Tap the answer box to re-read the screen.</div>
+  <div id="status">Tap Start for instant detection.</div>
 
   <div id="answerCard">
     <div id="qText">Waiting for question...</div>
@@ -55,16 +54,15 @@
   <script>
     const MODEL = "gemini-3.5-flash-lite";
     const STORAGE_KEY = "gemini_api_key";
-    const THINKING = "minimal";    // "minimal" = fastest (your original). Try "low" for harder questions.
 
     const SAMPLE_SIZE = 96;
     const GRID = 6;
-    const TICK_MS = 100;           // check the camera 10 times per second
-    const STEADY_DIFF = 6;         // frame-to-frame change below this = camera is steady
-    const SETTLE_MS = 400;         // must stay steady this long before sending
-    const CHANGE_THRESHOLD = 12;   // how different from the last sent frame = new question
-    const MIN_GAP_MS = 2000;       // minimum time between requests
-    const TIMEOUT_MS = 15000;
+    const TICK_MS = 100;          // Check the camera 10 times per second
+    const CHANGE_THRESHOLD = 7;   // Screen change that triggers a scan
+    const CHANGE_GAP_MS = 350;    // Minimum gap between scans when the screen changes
+    const IDLE_GAP_MS = 1200;     // Rescan interval when nothing changes
+    const MAX_IN_FLIGHT = 2;      // Don't wait for the previous reply
+    const TIMEOUT_MS = 8000;
 
     const $ = id => document.getElementById(id);
     const toggleBtn = $("toggleBtn"), keyBtn = $("keyBtn"), video = $("video");
@@ -76,9 +74,10 @@
     const captureCanvas = document.createElement("canvas");
     const captureCtx = captureCanvas.getContext("2d");
 
-    let running = false, busy = false, stream = null, wakeLock = null, loopTimer = null;
-    let prevGray = null, sentFrame = null, steadySince = 0, lastSent = 0, pauseUntil = 0;
-    let lastQuestion = "", controller = null;
+    let running = false, stream = null, wakeLock = null, loopTimer = null;
+    let lastSentFrame = null, lastSentTime = 0, pauseUntil = 0;
+    let lastQuestion = "", seq = 0, shownSeq = 0;
+    const inFlight = new Set();
 
     function setStatus(msg, color = "#3b82f6") {
       statusEl.textContent = msg;
@@ -143,8 +142,9 @@
     }
 
     // Shows the reply while it is still arriving
-    function render(text) {
-      if (!running || !text.startsWith("A:")) return;
+    function render(id, text) {
+      if (!running || id < shownSeq || !text.startsWith("A:")) return;
+      shownSeq = id;
       const [answer, question] = text.slice(2).split(/\nQ:/);
       aTextEl.textContent = answer.replace(/\nQ?$/, "").trim();
       if (question !== undefined) {
@@ -155,27 +155,22 @@
       }
     }
 
-    // ONE request. No retries. The next request only happens when the screen changes.
     async function scan() {
       const apiKey = localStorage.getItem(STORAGE_KEY) || "";
       if (!apiKey) return setStatus("Missing API key. Tap Set Key.", "#ef4444");
 
-      busy = true;
-      controller = new AbortController();
-      const myController = controller;
-      const timer = setTimeout(() => myController.abort(), TIMEOUT_MS);
-      setStatus("Reading question...", "#f59e0b");
+      const id = ++seq;
+      const controller = new AbortController();
+      inFlight.add(controller);
+      const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
       const promptText = `Read the question or problem on the screen in this camera image.
 Previous question already answered: ${lastQuestion ? JSON.stringify(lastQuestion) : "NONE"}
 
-Read the whole question and every option before answering. Solve it carefully, then pick the correct option.
-If the question or any option is cut off or too blurry to read, reply NONE. Never guess.
-
 Reply in plain text using exactly one of these:
-NONE
+NONE  (no question, or it is cut off or too blurry to read reliably)
 SAME  (it is the previous question)
-A: <if there are options: only the option letter and its text, like "B) 42". Otherwise one short answer.>
+A: <direct answer; for MCQ the option letter and text, then 1 short sentence why>
 Q: <short summary of the question>`;
 
       try {
@@ -183,10 +178,10 @@ Q: <short summary of the question>`;
           `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`,
           {
             method: "POST",
-            signal: myController.signal,
+            signal: controller.signal,
             headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
             body: JSON.stringify({
-              generationConfig: { thinkingConfig: { thinkingLevel: THINKING } },
+              generationConfig: { thinkingConfig: { thinkingLevel: "minimal" } },
               contents: [{ parts: [
                 { inline_data: { mime_type: "image/jpeg", data: grabImage() } },
                 { text: promptText }
@@ -196,7 +191,7 @@ Q: <short summary of the question>`;
         );
 
         if (!res.ok) {
-          pauseUntil = Date.now() + (res.status === 429 ? 15000 : 5000);
+          pauseUntil = Date.now() + (res.status === 429 ? 10000 : 3000);
           const data = await res.json().catch(() => ({}));
           throw new Error(data.error?.message || `HTTP ${res.status}`);
         }
@@ -216,50 +211,39 @@ Q: <short summary of the question>`;
             for (const part of chunk.candidates?.[0]?.content?.parts || []) {
               if (!part.thought) text += part.text || "";
             }
-            render(text.trimStart());
+            render(id, text.trimStart());
           }
         }
 
-        if (!running) return;
-        const t = text.trim();
-        if (t.startsWith("A:")) {
+        if (!running || id < shownSeq) return;
+        if (text.trim().startsWith("A:")) {
           if (navigator.vibrate) navigator.vibrate(50);
-          setStatus("Answered. Waiting for the next question...", "#10b981");
-        } else if (t.startsWith("SAME")) {
-          setStatus("Same question. Waiting for the next one...", "#60a5fa");
+          setStatus("Answered. Watching for the next question...", "#10b981");
         } else {
-          setStatus("No clear question. Hold steady on it, or tap the answer box.", "#9ca3af");
+          setStatus("Watching...", "#60a5fa");
         }
       } catch (err) {
-        if (running) {
-          const msg = err.name === "AbortError" ? "timed out" : err.message;
-          setStatus(`Error: ${msg}`, "#ef4444");
-        }
+        if (running && err.name !== "AbortError") setStatus(`Error: ${err.message}`, "#ef4444");
       } finally {
         clearTimeout(timer);
-        busy = false;
+        inFlight.delete(controller);
       }
     }
 
-    // Send only when: not busy, camera steady, and the screen is different from the last sent frame
     function watchTick() {
-      if (!running || video.readyState < 2) return;
       const now = Date.now();
+      if (!running || video.readyState < 2 || now < pauseUntil || inFlight.size >= MAX_IN_FLIGHT) return;
+
+      const since = now - lastSentTime;
+      if (since < CHANGE_GAP_MS) return;
 
       const curr = captureGray();
-      const motion = prevGray ? maxTileDiff(curr, prevGray) : 99;
-      prevGray = curr;
-      if (motion > STEADY_DIFF) steadySince = now;
-
-      if (busy || now < pauseUntil || now - lastSent < MIN_GAP_MS) return;
-      if (now - steadySince < SETTLE_MS) return;
-
-      const changed = !sentFrame || maxTileDiff(curr, sentFrame) > CHANGE_THRESHOLD;
-      if (!changed) return;
-
-      sentFrame = curr;     // remember it even if the reply is NONE or an error, so nothing is retried
-      lastSent = now;
-      scan();
+      const changed = !lastSentFrame || maxTileDiff(curr, lastSentFrame) > CHANGE_THRESHOLD;
+      if (changed || since >= IDLE_GAP_MS) {
+        lastSentFrame = curr;
+        lastSentTime = now;
+        scan();
+      }
     }
 
     async function requestWakeLock() {
@@ -286,14 +270,13 @@ Q: <short summary of the question>`;
         const track = stream.getVideoTracks()[0];
         const caps = track.getCapabilities ? track.getCapabilities() : {};
         if (caps.focusMode?.includes("continuous")) {
-          try { await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }); } catch {}
+          await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
         }
         await requestWakeLock();
 
         running = true;
-        busy = false;
-        prevGray = sentFrame = null;
-        steadySince = lastSent = pauseUntil = 0;
+        lastSentFrame = null;
+        lastSentTime = pauseUntil = 0;
         lastQuestion = "";
         toggleBtn.textContent = "Stop";
         toggleBtn.classList.add("stop");
@@ -307,11 +290,10 @@ Q: <short summary of the question>`;
     function stop() {
       running = false;
       clearInterval(loopTimer);
-      if (controller) controller.abort();
+      inFlight.forEach(c => c.abort());
       if (stream) stream.getTracks().forEach(t => t.stop());
       if (wakeLock) wakeLock.release().catch(() => {});
       stream = wakeLock = null;
-      busy = false;
       toggleBtn.textContent = "Start";
       toggleBtn.classList.remove("stop");
       setStatus("Stopped.", "#9ca3af");
@@ -322,8 +304,6 @@ Q: <short summary of the question>`;
     });
     keyBtn.addEventListener("click", () => getApiKey(true));
     toggleBtn.addEventListener("click", () => (running ? stop() : start()));
-    // Tap the answer box to read the current screen again
-    $("answerCard").addEventListener("click", () => { sentFrame = null; lastQuestion = ""; });
   </script>
 </body>
 </html>
