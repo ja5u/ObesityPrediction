@@ -49,6 +49,17 @@
 
   <div id="camBox"><video id="video" autoplay playsinline muted></video></div>
   <div class="bar"><button class="secondary" id="muse">Set Muse key</button><button id="copy" hidden>Copy Python</button></div>
+  <div id="keyState" style="font-size:13px;color:#93c5fd" role="status"></div>
+  <dialog id="keyDialog" style="background:#111827;color:white;border:1px solid #374151;border-radius:12px;width:min(92%,410px)">
+    <form id="keyForm">
+      <strong id="keyTitle"></strong>
+      <p id="keyNote" style="font-size:14px"></p>
+      <input type="password" id="newKey" aria-label="New API key" autocomplete="off" autocapitalize="none" spellcheck="false" required style="width:100%;padding:12px;font-size:16px">
+      <p style="font-size:13px">Save only on a private device. This site can read saved keys. Muse can receive scans when Gemini is unavailable.</p>
+      <p role="alert" id="keyError" style="color:#fca5a5"></p>
+      <div class="bar" style="flex-wrap:wrap"><button id="keySave" type="submit">Save</button><button type="button" class="secondary" id="keyCancel">Cancel</button><button type="button" class="stop" id="keyRemove">Remove</button></div>
+    </form>
+  </dialog>
   <div id="status">v2.2 · Center one question and tap Start.</div>
 
   <div id="answerCard">
@@ -93,24 +104,62 @@
       statusEl.style.borderLeftColor = color;
     }
 
-    function getApiKey(forcePrompt = false) {
-      let key = localStorage.getItem(STORAGE_KEY) || "";
-      if (!key || forcePrompt) {
-        const entered = prompt("Paste your Gemini API key (saved only on this device):", key);
-        if (entered === null) return null;
-        key = entered.trim();
-        if (key) {
-          localStorage.setItem(STORAGE_KEY, key);
-          setStatus("API key saved on this device.", "#10b981");
-        } else {
-          localStorage.removeItem(STORAGE_KEY);
-          setStatus("API key cleared.", "#9ca3af");
-        }
-      }
-      return key;
+    const MUSE_STORAGE = "muse_api_key";
+    function storedKey(name) {
+      try { return (localStorage.getItem(name) || "").trim(); } catch { return ""; }
     }
-
-    // Match the centered object-fit: cover preview, including portrait cameras.
+    let geminiKey = storedKey(STORAGE_KEY);
+    let editMuse = false;
+    const dialog = $("keyDialog"), entry = $("newKey");
+    function keyLabel(name, value) {
+      if (!value) return "Not set";
+      return storedKey(name) === value ? "Saved" : "This tab only";
+    }
+    function showKeyState() {
+      $("keyState").textContent = "Gemini · " + keyLabel(STORAGE_KEY, geminiKey) +
+        "   /   Muse · " + keyLabel(MUSE_STORAGE, museKey);
+      $("muse").textContent = museKey ? "Muse key" : "Set Muse key";
+    }
+    function editKey(meta) {
+      editMuse = meta;
+      const value = meta ? museKey : geminiKey;
+      entry.value = "";
+      entry.placeholder = value ? "Paste a replacement key" : "Paste your API key";
+      $("keyTitle").textContent = meta ? "Meta Muse key" : "Gemini key";
+      $("keyNote").textContent = value ? "Your current key is hidden. Cancel keeps it unchanged." : "No key set in this browser.";
+      $("keyRemove").hidden = !value;
+      $("keySave").textContent = value ? "Replace" : "Save";
+      $("keyError").textContent = "";
+      dialog.showModal();
+      entry.focus();
+    }
+    function updateKey(remove) {
+      const name = editMuse ? MUSE_STORAGE : STORAGE_KEY;
+      let value = "";
+      try { if (!remove) value = cleanApiKey(entry.value); }
+      catch (err) { $("keyError").textContent = err.message; return; }
+      let saved = false;
+      try {
+        if (remove) localStorage.removeItem(name);
+        else localStorage.setItem(name, value);
+        saved = localStorage.getItem(name) === (remove ? null : value);
+      } catch {}
+      if (!saved && (remove || storedKey(name))) {
+        $("keyError").textContent = "Browser storage unavailable. Could not change the saved key.";
+        return;
+      }
+      if (editMuse) museKey = value;
+      else geminiKey = value;
+      entry.value = "";
+      dialog.close();
+      showKeyState();
+      setStatus(remove ? "Key removed." : saved ? "Key saved in this browser." : "Storage blocked. Key available in this tab only.");
+      resumeAfterKeyChange();
+    }
+    $("keyForm").addEventListener("submit", event => { event.preventDefault(); updateKey(false); });
+    $("keyRemove").addEventListener("click", () => updateKey(true));
+    $("keyCancel").addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => { entry.value = ""; });
     function previewCrop() {
       const w = video.videoWidth, h = video.videoHeight;
       const ratio = video.clientWidth / video.clientHeight || w / h;
@@ -163,11 +212,9 @@
 
 
     let manual = false, lastSentFrame = null, previousFrame, stableSince, lastSentTime = 0;
-    let museKey = "", useMuse = false, authPaused = false;
+    let museKey = storedKey(MUSE_STORAGE), useMuse = false, authPaused = false;
     let failures = 0, retryAt = 0, reconnectTimer = null, reconnects = 0;
-    function googleKey() {
-      try { return (localStorage.getItem(STORAGE_KEY) || "").trim(); } catch { return ""; }
-    }
+    function googleKey() { return geminiKey; }
     function resumeAfterKeyChange() {
       if (!running) return;
       invalidateView();
@@ -181,15 +228,8 @@
         (useMuse ? "Meta Muse" : "Gemini") + " · Watching…");
     }
     const copy = $("copy");
-    $("muse").addEventListener("click", () => {
-      const key = prompt("Meta Muse key for this tab. Used directly without Gemini or after any Gemini request error. Meta usage may cost money. Leave empty to remove.");
-      if (key === null) return;
-      try { museKey = key.trim() ? cleanApiKey(key) : ""; }
-      catch (err) { return setStatus(err.message, "#ef4444"); }
-      $("muse").textContent = museKey ? "Muse ready" : "Set Muse key";
-      setStatus(museKey ? "Muse ready. Tap Start." : "Muse disabled.");
-      resumeAfterKeyChange();
-    });
+    showKeyState();
+    $("muse").addEventListener("click", () => editKey(true));
     copy.addEventListener("click", async () => {
       try { await navigator.clipboard.writeText(aTextEl.textContent); copy.textContent = "Copied"; }
       catch { setStatus("Select the code and copy it manually."); }
@@ -313,7 +353,7 @@ A: <direct answer, include the option letter only if visible, then one short sen
 Q: <question number if shown and a distinctive detail such as the SQL clause>`;
         async function ask(meta, controller) {
           setStatus(meta ? "Scanning with Meta Muse…" : "Scanning with Gemini…");
-          const key = cleanApiKey(meta ? museKey : localStorage.getItem(STORAGE_KEY));
+          const key = cleanApiKey(meta ? museKey : googleKey());
           const url = meta ? "https://api.meta.ai/v1/chat/completions" :
             `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`;
           const res = await fetch(url, {
@@ -461,8 +501,7 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
       reconnectTimer = setTimeout(() => { reconnectTimer = null; start(); }, delay * 1000);
     }
     async function start() {
-      let gemini = "";
-      try { gemini = (localStorage.getItem(STORAGE_KEY) || "").trim(); } catch {}
+      const gemini = googleKey();
       useMuse = !gemini;
       if (!gemini && !museKey) return setStatus("Set a Muse or Gemini key to start.", "#ef4444");
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -537,12 +576,7 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
     document.addEventListener("visibilitychange", () => {
       if (running && document.visibilityState === "visible") requestWakeLock();
     });
-    keyBtn.addEventListener("click", () => {
-      const key = getApiKey(true);
-      if (key === null) return;
-      if (key) useMuse = false;
-      resumeAfterKeyChange();
-    });
+    keyBtn.addEventListener("click", () => editKey(false));
     toggleBtn.addEventListener("click", () => (running || reconnectTimer !== null ? stop() : start()));
   </script>
 </body>
