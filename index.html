@@ -41,7 +41,7 @@
     #lastPython summary {cursor:pointer;color:#93c5fd}
     #savedCode, #aText.python {font:15px/1.55 monospace;white-space:pre;overflow:auto;tab-size:4;max-width:100%;color:#d1fae5}
     body.readingCode #camBox, body.readingCode #retryBtn, body.readingCode #keyBtn,
-    body.readingCode #muse, body.readingCode #keyState {display:none}
+    body.readingCode #holdLabel, body.readingCode #muse, body.readingCode #keyState {display:none}
     body.readingCode {height:100vh;height:100dvh;min-height:0}
     body.readingCode #answerCard {min-height:0;overflow:auto}
     body.readingCode #aText {flex:1;min-height:0;overscroll-behavior:contain}
@@ -58,6 +58,7 @@
 
   <div id="camBox"><video id="video" autoplay playsinline muted></video></div>
   <div class="bar"><button class="secondary" id="muse">Set Muse key</button><button id="copy" hidden>Copy Python</button></div>
+  <label id="holdLabel" style="font-size:14px;padding:6px 0"><input id="holdNext" type="checkbox"> Hold next answer · Python pauses automatically</label>
   <div id="keyState" style="font-size:13px;color:#93c5fd" role="status"></div>
   <div id="switchReason" role="status" hidden style="color:#fcd38d;font-size:13px;overflow-wrap:anywhere"></div>
   <dialog id="keyDialog" style="background:#111827;color:white;border:1px solid #374151;border-radius:12px;width:min(92%,410px)">
@@ -70,7 +71,7 @@
       <div class="bar" style="flex-wrap:wrap"><button id="keySave" type="submit">Save</button><button type="button" class="secondary" id="keyCancel">Cancel</button><button type="button" class="stop" id="keyRemove">Remove</button></div>
     </form>
   </dialog>
-  <div id="status">v2.2 · Center one question and tap Start.</div>
+  <div id="status">v2.3 · Center one question and tap Start.</div>
 
   <div id="answerCard">
     <div id="qText">Waiting for question…</div>
@@ -115,7 +116,7 @@
     const inFlight = new Set();
 
     function setStatus(msg, color = "#3b82f6") {
-      statusEl.textContent = "v2.2 · " + msg;
+      statusEl.textContent = "v2.3 · " + msg;
       statusEl.style.borderLeftColor = color;
     }
 
@@ -281,17 +282,32 @@
       aTextEl.textContent = "";
     }
     function parseReply(text) {
-      const code = text.trim().match(/^PYTHON:\s*([^\n]*)\n([\s\S]+)$/i);
-      if (code) {
-        const source = code[2].replace(/^\s*\x60{3}(?:python|py)?\s*\n/i, "").replace(/\n\x60{3}\s*$/, "").trimEnd();
-        return source ? { python: true, question: code[1], answer: source } : null;
+      const raw = text.replace(/\r/g, "").trim();
+      if (/^(?:\*\*)?NONE\.?(?:\*\*)?$/i.test(raw)) return {none:true};
+      const body = raw.replace(/^(?:\*\*)?(?:A|Answer)(?:\*\*)?\s*:(?:\*\*)?\s*/i, "");
+      const [main, question] = body.split(/\n\s*(?:\*\*)?(?:Q|Question)(?:\*\*)?\s*:(?:\*\*)?\s*/i);
+      const label = main.match(/^(?:\*\*)?python(?:\s*3)?(?:\*\*)?[ \t]*:(?:\*\*)?[ \t]*/i);
+      let source = main.slice(label?.[0].length || 0).trim(), title = question?.trim();
+      const fence = source.match(/(?:\x60{3}|~~~)[ \t]*(python3?|py)?[ \t]*\n([\s\S]*?)(?:\n[ \t]*(?:\x60{3}|~~~)|$)/i);
+      const statement = /^(?:(?:async\s+)?def\s+\w+\s*\(|class\s+\w+\s*[:(]|from\s+[\w.]+\s+import\s|import\s+[\w.]+|(?:print|input)\s*\(|(?:for|while|if)\s+.+:\s*$|[a-zA-Z_]\w*(?:\s*,\s*\w+)*\s*=(?!=))/m;
+      if (fence) source = fence[2].trim();
+      const start = source.search(statement);
+      const python = label || fence?.[1] || (start >= 0 &&
+        (source.includes("\n") || /^(?:def |class |print\(|import |from |.*\binput\()/.test(source)));
+      if (python) {
+        if (!fence && start > 0 && !/^(?:#|@)/.test(source)) {
+          title ||= source.slice(0,start).trim();
+          source = source.slice(start);
+        } else if (label && !fence && start < 0 && source.includes("\n")) {
+          title ||= source.split("\n")[0];
+          source = source.slice(source.indexOf("\n")+1);
+        }
+        return source ? {python:true,question:title,answer:source} : null;
       }
-      const clean = text.replace(/\r/g, "").replace(/\*\*/g, "").trim();
-      if (/^NONE\.?$/i.test(clean)) return { none: true };
-      const match = clean.match(/^(?:A|Answer)\s*:\s*([\s\S]+)/i);
-      if (!match) return null;
-      const [answer, question] = match[1].split(/\n\s*(?:Q|Question)\s*:\s*/i);
-      return answer.trim() ? { answer: answer.trim(), question: question?.trim() } : null;
+      if (main.trim() && (body !== raw || $("holdNext").checked)) {
+        return {answer:main.trim(),question:title};
+      }
+      return null;
     }
 
     async function readReply(res, active) {
@@ -467,7 +483,8 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
         if (!reply) throw new Error(errors.join(" · "));
         if (!active()) return;
         failures = retryAt = 0;
-        if (!reply.python && (document.hidden || video.readyState < 2 || sceneChanged(captureGray(), frame))) {
+        const hold = reply.python || ($("holdNext").checked && !reply.none);
+        if (!hold && (document.hidden || video.readyState < 2 || sceneChanged(captureGray(), frame))) {
           invalidateView();
           return;
         }
@@ -489,11 +506,16 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
             $("savedCode").textContent = reply.answer;
             $("savedCopy").textContent = "Copy Python";
             $("lastPython").open = false;
+          }
+          if (hold) {
+            $("holdNext").checked = false;
             $("lastPython").hidden = true;
+            copy.hidden = false;
+            copy.textContent = reply.python ? "Copy Python" : "Copy answer";
             stop(true);
             document.body.classList.add("readingCode");
             toggleBtn.textContent = "Resume scanning";
-            setStatus("Camera off · Scroll or copy your Python solution.", "#10b981");
+            setStatus("Camera off · Scroll or copy your answer.", "#10b981");
           } else setStatus((useMuse ? "Meta Muse" : "Gemini") + " · Answered. Watching for changes…", "#10b981");
           try { navigator.vibrate?.(50); } catch {}
         }
