@@ -37,6 +37,15 @@
     #aText.python { font: 15px/1.5 monospace; white-space: pre; overflow-x: auto; color: #d1fae5; }
     #answerCard { min-width: 0; }
     button {padding-inline: 10px}
+    #lastPython {padding:14px;background:#111827;border-radius:10px;min-width:0}
+    #lastPython summary {cursor:pointer;color:#93c5fd}
+    #savedCode, #aText.python {font:15px/1.55 monospace;white-space:pre;overflow:auto;tab-size:4;max-width:100%;color:#d1fae5}
+    body.readingCode #camBox, body.readingCode #retryBtn, body.readingCode #keyBtn,
+    body.readingCode #muse, body.readingCode #keyState {display:none}
+    body.readingCode {height:100vh;height:100dvh;min-height:0}
+    body.readingCode #answerCard {min-height:0;overflow:auto}
+    body.readingCode #aText {flex:1;min-height:0;overscroll-behavior:contain}
+    body.readingCode #copy {flex:1}
   </style>
 </head>
 <body>
@@ -50,6 +59,7 @@
   <div id="camBox"><video id="video" autoplay playsinline muted></video></div>
   <div class="bar"><button class="secondary" id="muse">Set Muse key</button><button id="copy" hidden>Copy Python</button></div>
   <div id="keyState" style="font-size:13px;color:#93c5fd" role="status"></div>
+  <div id="switchReason" role="status" hidden style="color:#fcd38d;font-size:13px;overflow-wrap:anywhere"></div>
   <dialog id="keyDialog" style="background:#111827;color:white;border:1px solid #374151;border-radius:12px;width:min(92%,410px)">
     <form id="keyForm">
       <strong id="keyTitle"></strong>
@@ -67,6 +77,11 @@
     <div id="aText"></div>
   </div>
 
+  <details id="lastPython" hidden>
+    <summary>Last Python solution</summary>
+    <pre id="savedCode"></pre>
+    <button id="savedCopy" class="secondary">Copy Python</button>
+  </details>
   <script>
     const MODEL = "gemini-3.5-flash-lite";
     const STORAGE_KEY = "gemini_api_key";
@@ -212,6 +227,24 @@
 
 
     let manual = false, lastSentFrame = null, previousFrame, stableSince, lastSentTime = 0;
+    function providerNotice(message = "") {
+      $("switchReason").textContent = message;
+      $("switchReason").hidden = !message;
+    }
+    function requestFailure(err, timedOut) {
+      if (timedOut) return {reason:"Timed out after 30 seconds"};
+      const code = Number(err.code);
+      const message = String(err.message || err.name || "Request failed");
+      const temporary = /per[ _-]?(minute|second)|too many requests|temporar|overload|rate.limit/i.test(message);
+      const billing = code === 402 || /billing (?:is )?(?:required|disabled|not enabled)|out of credits|insufficient (?:credits|balance)|payment required/i.test(message);
+      const quota = !temporary && (code === 429 || /quota|resource.exhausted|daily limit/i.test(message));
+      let reason = message;
+      for (const key of [googleKey(), museKey]) {
+        if (key) reason = reason.split(key).join("[hidden]");
+      }
+      const prefix = code ? "HTTP " + code + " · " : "";
+      return {immediate:billing || quota, reason:prefix + reason.replace(/\s+/g," ").slice(0,180)};
+    }
     let museKey = storedKey(MUSE_STORAGE), useMuse = false, authPaused = false;
     let failures = 0, retryAt = 0, reconnectTimer = null, reconnects = 0;
     function googleKey() { return geminiKey; }
@@ -220,6 +253,7 @@
       invalidateView();
       const gemini = googleKey();
       failures = retryAt = 0;
+      providerNotice();
       useMuse = !gemini;
       authPaused = !gemini && !museKey;
       retryBtn.disabled = authPaused;
@@ -233,6 +267,12 @@
     copy.addEventListener("click", async () => {
       try { await navigator.clipboard.writeText(aTextEl.textContent); copy.textContent = "Copied"; }
       catch { setStatus("Select the code and copy it manually."); }
+    });
+    $("savedCopy").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText($("savedCode").textContent);
+        $("savedCopy").textContent = "Copied";
+      } catch { $("savedCopy").textContent = "Select the code to copy"; }
     });
     function clearAnswer() {
       copy.hidden = true;
@@ -347,12 +387,12 @@
         const image = grabImage();
         const task = `Solve only the question nearest the center. Ignore fragments of neighboring questions, prior selections and feedback. Read all relevant code and table rows carefully. If essential information is missing or blurry, reply only NONE. Do not guess option letters.
 For aptitude and reasoning, reread numbers, units, negations and choices. Solve independently, verify by substitution or a second method, and check the exact option letter against the option text. Give a concise calculation or decisive reason. If ambiguous, explain the ambiguity instead of guessing.
-For programming tasks asking for an implementation, write a complete runnable Python 3 solution. Follow the exact function signature, input/output format and constraints. Use standard library only. Output PYTHON: followed by a short title on the first line, then only the Python source with indentation, no markdown fences or explanation. For SQL queries, MCQs and output prediction, answer directly instead.
+For implementation tasks, write the shortest clear, correct Python 3 solution that meets the time and memory constraints. Prefer efficient algorithms, meaningful names and simple built-ins. Avoid unnecessary classes, helpers, comments, examples, boilerplate and clever one-liners. If a function is requested, give only that function and needed imports. Otherwise provide a complete runnable program. Follow the exact function signature, input/output format and constraints. Use standard library only. Output PYTHON: followed by a short title on the first line, then only the Python source with indentation, no markdown fences or explanation. For SQL queries, MCQs and output prediction, answer directly instead.
 For other questions use this format:
 A: <direct answer, include the option letter only if visible, then one short sentence why>
 Q: <question number if shown and a distinctive detail such as the SQL clause>`;
         async function ask(meta, controller) {
-          setStatus(meta ? "Scanning with Meta Muse…" : "Scanning with Gemini…");
+          setStatus(meta ? "Scanning with Meta Muse…" : retried ? "Retrying Gemini…" : "Scanning with Gemini…");
           const key = cleanApiKey(meta ? museKey : googleKey());
           const url = meta ? "https://api.meta.ai/v1/chat/completions" :
             `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`;
@@ -372,7 +412,7 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
           });
           if (!res.ok) {
             const data = await res.json().catch(() => ({}));
-            throw Object.assign(new Error(data.error?.message || res.statusText), {code:res.status});
+            throw Object.assign(new Error(data.error?.message || res.statusText || "Request failed"), {code:res.status});
           }
           if (!meta) return readReply(res, active);
           const data = await res.json();
@@ -391,7 +431,9 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
         }
         let reply;
         const errors = [];
-        for (const meta of providers) {
+        let retried = false;
+        for (let index = 0; index < providers.length; index++) {
+          const meta = providers[index];
           if (!active() || document.hidden) return;
           useMuse = meta;
           const controller = new AbortController();
@@ -403,18 +445,29 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
           } catch (err) {
             if (!active()) return;
             clearAnswer();
-            errors.push((meta ? "Muse" : "Gemini") + " " +
-              (controller.signal.aborted ? "timeout" : err.code || err.message));
+            const failure = requestFailure(err, controller.signal.aborted);
+            errors.push((meta ? "Muse" : "Gemini") + " · " + failure.reason);
+            if (!meta && !retried && !failure.immediate) {
+              retried = true;
+              providerNotice("Retrying Gemini once · " + failure.reason);
+              providers.splice(index + 1, 0, false);
+            } else if (index + 1 < providers.length) {
+              const next = providers[index + 1] ? "Muse" : "Gemini";
+              providerNotice("Switched to " + next + (retried && !meta ? " after one retry" : "") + " · " + failure.reason);
+            } else if (retried) {
+              providerNotice("Gemini retry failed · " + failure.reason);
+            }
           } finally {
             clearTimeout(timer);
             controller.abort();
             inFlight.delete(controller);
           }
         }
+        if (reply && retried && !useMuse) providerNotice();
         if (!reply) throw new Error(errors.join(" · "));
         if (!active()) return;
         failures = retryAt = 0;
-        if (document.hidden || video.readyState < 2 || sceneChanged(captureGray(), frame)) {
+        if (!reply.python && (document.hidden || video.readyState < 2 || sceneChanged(captureGray(), frame))) {
           invalidateView();
           return;
         }
@@ -433,8 +486,15 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
           if (reply.python) {
             aTextEl.classList.add("python");
             copy.hidden = false;
-          }
-          setStatus((useMuse ? "Meta Muse" : "Gemini") + " · Answered. Watching for changes…", "#10b981");
+            $("savedCode").textContent = reply.answer;
+            $("savedCopy").textContent = "Copy Python";
+            $("lastPython").open = false;
+            $("lastPython").hidden = true;
+            stop(true);
+            document.body.classList.add("readingCode");
+            toggleBtn.textContent = "Resume scanning";
+            setStatus("Camera off · Scroll or copy your Python solution.", "#10b981");
+          } else setStatus((useMuse ? "Meta Muse" : "Gemini") + " · Answered. Watching for changes…", "#10b981");
           try { navigator.vibrate?.(50); } catch {}
         }
       } catch (err) {
@@ -456,7 +516,7 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
 
 
     function watchTick() {
-      if (!running || authPaused || document.hidden || video.readyState < 2 || !video.videoWidth) return;
+      if (!running || busy || authPaused || document.hidden || video.readyState < 2 || !video.videoWidth) return;
       const now = Date.now();
       try {
         const frame = captureGray();
@@ -501,7 +561,10 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
       reconnectTimer = setTimeout(() => { reconnectTimer = null; start(); }, delay * 1000);
     }
     async function start() {
+      document.body.classList.remove("readingCode");
+      $("lastPython").hidden = !$("savedCode").textContent;
       const gemini = googleKey();
+      providerNotice();
       useMuse = !gemini;
       if (!gemini && !museKey) return setStatus("Set a Muse or Gemini key to start.", "#ef4444");
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -553,12 +616,15 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>`;
       }
     }
 
-    function stop() {
+    function stop(keepCode = false) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
       session++;
-      clearAnswer();
-      qTextEl.textContent = "Waiting for question…";
+      busy = false;
+      if (!keepCode) {
+        clearAnswer();
+        qTextEl.textContent = "Waiting for question…";
+      }
       retryBtn.disabled = true;
       running = false;
       if (stream) stream.getVideoTracks().forEach(track => track.onended = null);
