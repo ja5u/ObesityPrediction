@@ -71,7 +71,7 @@
       <div class="bar" style="flex-wrap:wrap"><button id="keySave" type="submit">Save</button><button type="button" class="secondary" id="keyCancel">Cancel</button><button type="button" class="stop" id="keyRemove">Remove</button></div>
     </form>
   </dialog>
-  <div id="status">v2.3 · Center one question and tap Start.</div>
+  <div id="status">v2.5 · Center one question and tap Start.</div>
 
   <div id="answerCard">
     <div id="qText">Waiting for question…</div>
@@ -116,7 +116,7 @@
     const inFlight = new Set();
 
     function setStatus(msg, color = "#3b82f6") {
-      statusEl.textContent = "v2.3 · " + msg;
+      statusEl.textContent = "v2.5 · " + msg;
       statusEl.style.borderLeftColor = color;
     }
 
@@ -331,7 +331,11 @@
         }
         const reply = parseReply(text);
         if (reply?.answer && changedSince === null && active() && !document.hidden) {
-          if (reply.python) aTextEl.classList.add("python");
+          if (reply.python) {
+            aTextEl.textContent = "";
+            qTextEl.textContent = "Receiving complete Python program…";
+            return;
+          }
           aTextEl.textContent = reply.answer;
           qTextEl.textContent = "Receiving answer…";
         }
@@ -403,7 +407,10 @@
         const image = grabImage();
         const task = `Solve only the question nearest the center. Ignore fragments of neighboring questions, prior selections and feedback. Read all relevant code and table rows carefully. If essential information is missing or blurry, reply only NONE. Do not guess option letters.
 For aptitude and reasoning, reread numbers, units, negations and choices. Solve independently, verify by substitution or a second method, and check the exact option letter against the option text. Give a concise calculation or decisive reason. If ambiguous, explain the ambiguity instead of guessing.
-For implementation tasks, write the shortest clear, correct Python 3 solution that meets the time and memory constraints. Prefer efficient algorithms, meaningful names and simple built-ins. Avoid unnecessary classes, helpers, comments, examples, boilerplate and clever one-liners. If a function is requested, give only that function and needed imports. Otherwise provide a complete runnable program. Follow the exact function signature, input/output format and constraints. Use standard library only. Output PYTHON: followed by a short title on the first line, then only the Python source with indentation, no markdown fences or explanation. For SQL queries, MCQs and output prediction, answer directly instead.
+For implementation tasks, solve the specific problem shown. Read its requirements, constraints, input format, output format and examples. Do not assume a familiar variant. If essential details are missing or unreadable, reply NONE.
+Write a concise, complete runnable Python 3 program using the standard library. Read the actual input through sys.stdin or sys.stdin.buffer and write only the required output to stdout. Preserve any required function signature and call it from the program. Follow the stated input structure exactly. Never hardcode sample data, results, test counts or special cases inferred only from examples.
+Choose a simple efficient algorithm appropriate to the stated constraints. Before answering, silently review the whole program. From this problem's requirements, derive relevant edge cases and potential failure modes. Trace the supplied examples and independent cases of your own, check results against the specification, and verify input parsing, algorithm correctness, resource usage and exact output. Fix any issues and recheck. Do not claim actual execution.
+Output PYTHON: and a short title on the first line, followed by only the complete Python source with normal indentation. No explanations, Markdown fences, HTML entities or escaped punctuation. For SQL queries, MCQs and output prediction, answer directly instead.
 For other questions use this format:
 A: <direct answer, include the option letter only if visible, then one short sentence why>
 Q: <question number if shown and a distinctive detail such as the SQL clause>`;
