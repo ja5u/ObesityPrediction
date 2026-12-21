@@ -40,15 +40,16 @@
 
   <div class="bar">
     <button id="toggleBtn">Start</button>
-    <button id="retryBtn" class="secondary" disabled>Rescan</button>
+    <button id="retryBtn" class="secondary" disabled>Scan</button>
     <button id="keyBtn" class="secondary">Set Key</button>
   </div>
 
   <div id="camBox"><video id="video" autoplay playsinline muted></video></div>
-  <div id="status">v2 · Center one question and tap Start.</div>
+  <label style="font-size:14px"><input type="checkbox" id="mode" checked> Auto · Check question text on device</label>
+  <div id="status">v3 · Center one question and tap Start.</div>
 
   <div id="answerCard">
-    <div id="qText">Waiting for question...</div>
+    <div id="qText">Scan switches to manual mode.</div>
     <div id="aText"></div>
   </div>
 
@@ -58,8 +59,8 @@
 
     const SAMPLE_SIZE = 96;
     const GRID = 6;
-    const TICK_MS = 100;          // Check the camera 10 times per second
-    const CHANGE_THRESHOLD = 7;   // Screen change that triggers a scan
+
+    const CHANGE_THRESHOLD = 7;   // Skip local OCR on identical frames
     const $ = id => document.getElementById(id);
     const toggleBtn = $("toggleBtn"), keyBtn = $("keyBtn"), video = $("video");
     const statusEl = $("status"), qTextEl = $("qText"), aTextEl = $("aText");
@@ -71,12 +72,12 @@
     const captureCtx = captureCanvas.getContext("2d");
 
     let running = false, stream = null, wakeLock = null, loopTimer = null;
-    let lastSentFrame = null, lastSentTime = 0, pauseUntil = 0;
+
 
     const inFlight = new Set();
 
     function setStatus(msg, color = "#3b82f6") {
-      statusEl.textContent = "v2 · " + msg;
+      statusEl.textContent = "v3 · " + msg;
       statusEl.style.borderLeftColor = color;
     }
 
@@ -145,9 +146,9 @@
       return captureCanvas.toDataURL("image/jpeg", 0.85).split(",")[1];
     }
 
-    let busy = false, session = 0, previousFrame, stableSince, failures = 0;
+    let busy = false, session = 0;
     const retryBtn = $("retryBtn");
-    let manual = false, retryAt = 0, unreadable = false;
+
 
     function parseReply(text) {
       const clean = text.replace(/\r/g, "").replace(/\*\*/g, "").trim();
@@ -178,7 +179,7 @@
           if (!part.thought) text += part.text || "";
         }
         const reply = parseReply(text);
-        if (reply?.answer && active() && changedSince === null && !document.hidden) {
+        if (reply?.answer && active() && !document.hidden) {
           aTextEl.textContent = reply.answer;
           qTextEl.textContent = "Receiving answer…";
         }
@@ -198,47 +199,125 @@
       return reply;
     }
 
-    let scanningFrame = null, changedSince = null, waitingSince = null;
+    let workerPromise, reading = false, candidate = null, lastRead = null;
+    let current = null, nextCheck = 0, nextSend = 0, requestId = 0;
+    let auto = true;
+    const mode = $("mode");
 
-    // Compare coarse brightness blocks to tolerate small movements of individual letters.
-    function sceneChanged(a, b) {
-      let peak = 0, total = 0;
-      for (let y = 0; y < SAMPLE_SIZE; y += 8) {
-        for (let x = 0; x < SAMPLE_SIZE; x += 8) {
-          let diff = 0;
-          for (let j = 0; j < 8; j++) {
-            const offset = (y + j) * SAMPLE_SIZE + x;
-            for (let i = offset; i < offset + 8; i++) diff += a[i] - b[i];
-          }
-          const delta = Math.abs(diff) / 64;
-          total += delta;
-          peak = Math.max(peak, delta);
+    function loadReader() {
+      if (!workerPromise) workerPromise = (async () => {
+        if (!window.Tesseract) {
+          await new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.src = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
+            script.onload = resolve;
+            script.onerror = reject;
+            document.head.appendChild(script);
+          });
         }
-      }
-      return total / (SAMPLE_SIZE / 8) ** 2 > 7 || peak > 55 ||
-        (peak > 18 && maxTileDiff(a, b) > 16);
+        return Tesseract.createWorker("eng");
+      })().catch(err => { workerPromise = null; throw err; });
+      return workerPromise;
     }
 
-    function invalidateView() {
-      session++;
-      inFlight.forEach(c => c.abort());
-      busy = false;
-      scanningFrame = lastSentFrame = changedSince = waitingSince = null;
-      aTextEl.textContent = "";
-      qTextEl.textContent = "Center one question and hold steady.";
-      setStatus("View changed. Waiting for a clear frame…");
+    function identify(text, confidence) {
+      if (!(confidence >= 52)) return null;
+      const clean = text.toLowerCase().split(/your answer:|correct:|report this/)[0];
+      const body = clean.replace(/what does (?:this|the following) (?:sql )?query return\s*\??/g, " ");
+      const words = body.match(/[a-z0-9]+/g) || [];
+      if (words.length < 4 || !/[?]|\b(what|which|why|how|find|solve|given|choose|calculate|determine|select|predict|identify|output|evaluate|explain|q\s*\d+)\b/.test(clean)) return null;
+      const number = clean.match(/^\s*(?:q(?:uestion)?\s*[.:#-]?\s*)(\d+)\b/m)?.[1];
+      return { number, words: new Set(words.filter(w => w.length > 1 || /\d/.test(w))) };
     }
 
-    async function scan(frame) {
-      scanningFrame = frame;
-      waitingSince = changedSince = null;
+    function similar(a,b,threshold) {
+      if (!a || !b) return false;
+      if (a.number && b.number && a.number !== b.number) return false;
+      let common = 0;
+      for (const word of a.words) if (b.words.has(word)) common++;
+      return 2 * common >= threshold * (a.words.size + b.words.size);
+    }
+
+    async function checkQuestion() {
+      if (!running || !auto || reading || document.hidden || video.readyState < 2 ||
+          !video.videoWidth || Date.now() < nextCheck) return;
+      const frame = captureGray();
+      if (!candidate && lastRead && maxTileDiff(frame, lastRead) < CHANGE_THRESHOLD) return;
+      reading = true;
       const run = session;
-      const active = () => running && session === run;
+      try {
+        const worker = await loadReader();
+        if (!running || !auto || run !== session || document.hidden) return;
+        const image = grabImage();
+        const {data} = await worker.recognize("data:image/jpeg;base64," + image);
+        if (!running || !auto || run !== session || document.hidden) return;
+        const found = identify(data.text, data.confidence);
+        if (!found) {
+          candidate = lastRead = null;
+          if (!current && !busy) setStatus("Center a readable question or tap Scan.");
+          return;
+        }
+        lastRead = frame;
+        if ((found.number && found.number === current?.number) || similar(found, current, 0.56)) {
+          candidate = null;
+          return;
+        }
+        if (!similar(found, candidate, 0.78)) {
+          candidate = found;
+          return;
+        }
+        if (busy) {
+          requestId++;
+          inFlight.forEach(c => c.abort());
+          busy = false;
+          retryBtn.disabled = false;
+        }
+        if (Date.now() < nextSend) {
+          aTextEl.textContent = "";
+          qTextEl.textContent = "New question detected.";
+          setStatus("Waiting briefly before the next request…");
+          return;
+        }
+        current = found;
+        candidate = null;
+        scan(image);
+      } catch {
+        if (run === session && auto) {
+          setAuto(false);
+          setStatus("Text detection unavailable. Tap Scan for one image.");
+        }
+      } finally {
+        reading = false;
+        nextCheck = Date.now() + (candidate ? 450 : 1500);
+      }
+    }
+
+    function setAuto(on) {
+      auto = on;
+      mode.checked = on;
+      candidate = lastRead = null;
+      nextCheck = 0;
+      if (running && !busy) setStatus(on ? "Checking question text locally…" : "Manual mode. Tap Scan.");
+    }
+
+    mode.addEventListener("change", () => setAuto(mode.checked));
+    retryBtn.addEventListener("click", () => {
+      if (!running || busy || video.readyState < 2) return;
+      setAuto(false);
+      current = null;
+      try { scan(grabImage()); } catch { setStatus("Camera not ready. Try again."); }
+    });
+
+    async function scan(image) {
+      const id = ++requestId;
+      nextSend = Date.now() + 8000;
+
+      const run = session;
+      const active = () => running && session === run && id === requestId;
       busy = true;
-      manual = false;
-      retryAt = 0;
+
       retryBtn.disabled = true;
-      lastSentTime = Date.now();
+
       const controller = new AbortController();
       inFlight.add(controller);
       const timer = setTimeout(() => controller.abort(), 30000);
@@ -260,7 +339,7 @@
             body: JSON.stringify({
               generationConfig: { thinkingConfig: { thinkingLevel: "minimal" } },
               contents: [{ parts: [
-                { inline_data: { mime_type: "image/jpeg", data: grabImage() } },
+                { inline_data: { mime_type: "image/jpeg", data: image } },
                 { text: `Solve only the question nearest the center. Ignore fragments of neighboring questions, prior selections and feedback. Read all relevant code and table rows carefully. If essential information is missing or blurry, reply only NONE. Do not guess option letters.
 Otherwise use plain text in this format:
 A: <direct answer, include the option letter only if visible, then one short sentence why>
@@ -280,20 +359,14 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>` }
         }
         const reply = await readReply(res, active);
         if (!active()) return;
-        if (document.hidden || video.readyState < 2 || sceneChanged(captureGray(), frame)) {
-          invalidateView();
-          return;
-        }
-        failures = 0;
-        lastSentFrame = frame;
-        unreadable = !!reply.none;
+
         if (reply.none) {
           qTextEl.textContent = "Fit the whole question in view and hold steady.";
-          setStatus("No readable question. Adjust the view or tap Rescan.");
+          setStatus("No readable question. Adjust the view and tap Scan.");
         } else {
           qTextEl.textContent = reply.question ? "Q: " + reply.question : "";
           aTextEl.textContent = reply.answer;
-          setStatus("Answered. Watching for changes…", "#10b981");
+          setStatus(auto ? "Answered. Watching for a new question." : "Manual mode. Tap Scan for the next question.", "#10b981");
           try { navigator.vibrate?.(50); } catch {}
         }
       } catch (err) {
@@ -309,64 +382,19 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>` }
           setStatus("Scanning stopped. Check Gemini usage." + hint + " " + reason, "#ef4444");
           return;
         }
-        if ((status >= 400 && status < 500 && status !== 408) || ++failures > 4) {
-          stop();
-          return setStatus(reason + " · Scanning stopped. Tap Start to try again.", "#ef4444");
-        }
-        const delay = Math.max(wait, 2500 * 2 ** (failures - 1));
-        pauseUntil = retryAt = Date.now() + delay;
-        setStatus(reason + " · Retrying in " + Math.ceil(delay / 1000) + "s.", "#f59e0b");
+        setAuto(false);
+        setStatus(reason + " · No automatic retry. Tap Scan.", "#f59e0b");
       } finally {
         clearTimeout(timer);
         controller.abort();
         inFlight.delete(controller);
         if (active()) {
           busy = false;
-          scanningFrame = null;
-          retryBtn.disabled = Date.now() < pauseUntil;
-        }
-      }
-    }
-
-    function watchTick() {
-      const now = Date.now();
-      if (!running || document.hidden || now < pauseUntil) return;
-      retryBtn.disabled = busy;
-      if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
-        setStatus("Waiting for camera frames…");
-        return;
-      }
-      try {
-        const frame = captureGray();
-        if (!previousFrame || maxTileDiff(frame, previousFrame) > CHANGE_THRESHOLD) {
-          previousFrame = frame;
-          stableSince = now;
-        }
-        const reference = scanningFrame || lastSentFrame;
-        if (reference && sceneChanged(frame, reference)) {
-          changedSince ??= now;
-          if (!manual && now - changedSince < 180) return;
-          invalidateView();
           retryBtn.disabled = false;
-        } else {
-          changedSince = null;
         }
-        if (busy) return;
-        if (lastSentFrame && !retryAt && !manual) return;
-        waitingSince ??= now;
-        if (manual || ((now - stableSince >= 400 || now - waitingSince >= 1600) &&
-            now - lastSentTime >= 2500)) {
-          scan(frame);
-        } else if (retryAt && now >= retryAt) {
-          setStatus("Ready to retry. Hold steady or tap Rescan.");
-        }
-      } catch (err) {
-        stop();
-        setStatus("Camera capture failed. " + err.message, "#ef4444");
       }
     }
 
-    retryBtn.addEventListener("click", () => { manual = true; watchTick(); });
 
     async function requestWakeLock() {
       if ("wakeLock" in navigator) {
@@ -398,13 +426,11 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>` }
         await requestWakeLock();
 
         running = true;
-        lastSentFrame = null;
-        lastSentTime = pauseUntil = 0;
-        scanningFrame = waitingSince = changedSince = previousFrame = null;
-        retryAt = failures = 0;
-        busy = unreadable = manual = false;
+        current = candidate = lastRead = null;
+        busy = false;
+        nextCheck = 0;
         retryBtn.disabled = false;
-        qTextEl.textContent = "Hold steady or tap Rescan.";
+        qTextEl.textContent = "Hold steady or tap Scan.";
         aTextEl.textContent = "";
         track.onended = () => {
           if (stream?.getVideoTracks()[0] !== track) return;
@@ -413,8 +439,8 @@ Q: <question number if shown and a distinctive detail such as the SQL clause>` }
         };
         toggleBtn.textContent = "Stop";
         toggleBtn.classList.add("stop");
-        setStatus("Watching...");
-        loopTimer = setInterval(watchTick, TICK_MS);
+        setAuto(mode.checked);
+        loopTimer = setInterval(checkQuestion, 250);
       } catch (err) {
         stop();
         setStatus(`Camera error: ${err.message}`, "#ef4444");
